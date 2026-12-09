@@ -105,7 +105,7 @@ def train(data_generator, loss_function, batch_size = 16,
 
 def segment(config, model_weights, model_config = None,
             tomo_uri = 'wbp@10.0', seg_uri = 'predict:octopi/1',
-            run_ids = None, batch_size = 1, swbs = 4, overlap = 0.5, ntta = 4):
+            run_ids = None, batch_size = 1, swbs = 4, overlap = 0.5, ntta = None):
     """
     Segment a Dataset using a Trained Model or Ensemble of Models
 
@@ -117,7 +117,8 @@ def segment(config, model_weights, model_config = None,
         seg_uri (str): Segmentation output URI in the form "name:user_id/session_id", e.g. "predict:octopi/1"
         swbs (int): The sliding window batch size for inference
         overlap (float): The overlap between sliding windows for inference
-        ntta (int): The number of test-time augmentations for inference
+        ntta (int): The number of test-time augmentations for inference. None: the model's own
+            setting for easymode slab networks, otherwise 4
         run_ids (list): The list of run IDs to use for segmentation
     """
 

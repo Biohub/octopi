@@ -1,5 +1,5 @@
 from octopi.entry_points import common
-from typing import List
+from typing import List, Optional
 import rich_click as click
 
 def inference(
@@ -11,7 +11,7 @@ def inference(
     run_ids: List[str],
     swbs: int,
     overlap: float,
-    ntta: int
+    ntta: Optional[int]
     ):
     """
     Perform segmentation inference using a model on provided tomograms.

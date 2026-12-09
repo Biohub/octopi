@@ -8,6 +8,7 @@ import torch.multiprocessing as mp
 from contextlib import nullcontext
 from dataclasses import dataclass
 from octopi.models import common
+from octopi.pytorch import slab_inference
 from octopi.utils import io
 from tqdm import tqdm
 import numpy as np
@@ -34,7 +35,7 @@ class Predictor:
                  model_weights: Union[str, List[str]],
                  sw_bs: int = 4,
                  overlap: float = 0.5,
-                 ntta: int = 4,
+                 ntta: Optional[int] = None,
                  device: Optional[str] = None,
                  rank: int = 0,
                  compile_model: bool = False,
@@ -46,7 +47,8 @@ class Predictor:
             config (str): Path to the Copick project configuration file.
             model_config (Union[str, List[str]]): Path(s) to the model configuration file(s).
             model_weights (Union[str, List[str]]): Path(s) to the model weight file(s).
-            ntta (int, optional): Number of test-time augmentations. Defaults to 4.
+            ntta (int, optional): Number of test-time augmentations. Defaults to the model's own
+                setting for easymode slab networks, otherwise 4.
             device (Optional[str], optional): Device to run inference on. Defaults to None, which selects 'cuda' if available.
             rank (int, optional): Rank of the current process for distributed inference. Defaults to 0.
         """
@@ -64,16 +66,6 @@ class Predictor:
         num_gpus = torch.cuda.device_count()
         if num_gpus == 0:
             raise RuntimeError("No GPUs available.")
-
-        # Initialize TTA if enabled
-        max_ntta = 8
-        self.ntta = ntta
-        if self.ntta < 2: 
-            self.ntta = 1
-        elif self.ntta > max_ntta:
-            print(f'[WARNING] ntta={ntta} is greater than max supported {max_ntta}. Setting ntta={max_ntta}.')
-            self.ntta = max_ntta
-        self.create_tta_augmentations() 
 
         # Determine if Model Soup is Enabled
         if isinstance(model_weights, str):
@@ -104,7 +96,19 @@ class Predictor:
 
         # Load the model(s)
         self._load_models(model_config, model_weights)
-    
+
+        # Initialize TTA if enabled
+        if ntta is None:
+            ntta = self.slab['tta'] if self.slab else 4
+        max_ntta = 8
+        self.ntta = ntta
+        if self.ntta < 2:
+            self.ntta = 1
+        elif self.ntta > max_ntta:
+            print(f'[WARNING] ntta={ntta} is greater than max supported {max_ntta}. Setting ntta={max_ntta}.')
+            self.ntta = max_ntta
+        self.create_tta_augmentations()
+
         # Force CPU Assembly
         self._force_cpu_assembly = False
 
@@ -135,11 +139,19 @@ class Predictor:
     def _load_models(self, model_config: List[str], model_weights: List[str]):
         """Load a single model or multiple models for soup."""
         
-        self.models = []
-        for i, (config_path, weights_path) in enumerate(zip(model_config, model_weights)):
+        configs = [io.load_yaml(path) for path in model_config]
 
-            # Load the Model Config and Model Builder
-            current_modelconfig = io.load_yaml(config_path)
+        # easymode (Ais) slab networks run through their own tiling (octopi.pytorch.slab_inference)
+        # and output a probability rather than logits, so they cannot be averaged with other models.
+        is_slab = [cfg['model'].get('inference') == 'slab-3d' for cfg in configs]
+        if any(is_slab) and len(configs) > 1:
+            raise ValueError("easymode slab networks cannot be ensembled (model soup): pass a single model.")
+        self.slab = configs[0]['model'] if is_slab[0] else None
+
+        self.models = []
+        for current_modelconfig, weights_path in zip(configs, model_weights):
+
+            # Load the Model Builder
             model_builder = common.get_model(current_modelconfig['model']['architecture'])
 
             # Check if the weights file exists
@@ -170,9 +182,9 @@ class Predictor:
 
         # Set the Number of Classes and Input Dimensions - Assume All Models are the Same
         self.Nclass = current_modelconfig['model']['num_classes']     
-        self.dim_in = current_modelconfig['model']['dim_in']
+        self.dim_in = current_modelconfig['model'].get('dim_in')
         self.input_dim = None
-        # Pretrained networks (e.g. easymode) record the voxel size they were trained at.
+        # Pretrained networks (e.g. easymode) record the tomogram voxel size they expect.
         self.model_voxel_size = current_modelconfig['model'].get('voxel_size')
 
         # Print a message if Model Soup is Enabled
@@ -260,11 +272,35 @@ class Predictor:
         return acc_logits[0]  # shape [Nclass, Z, Y, X]
 
 
-    def _run_inference(self, input_data):
+    def _run_slab_inference(self, input_data, voxel_size: float):
+        """Label maps from an easymode slab network: foreground where its probability exceeds the
+        model's threshold. TTA and tiling follow Ais (see octopi.pytorch.slab_inference)."""
+        results = []
+        for sample in input_data:
+            try:
+                prob = slab_inference.predict_slab_3d(
+                    self.model, sample[0].cpu().numpy(), voxel_size, self.slab['apix'],
+                    self.slab['model_depth'], self.slab['z_jitter'],
+                    ntta=self.ntta, batch_size=self.sw_bs,
+                )
+            except torch.cuda.OutOfMemoryError as e:
+                # The CPU-assembly fallback would not help: only the tiles live on the GPU.
+                raise RuntimeError(
+                    f"The GPU ran out of memory running {self.sw_bs} easymode tiles at a time; "
+                    "lower --sliding-window-batch-size."
+                ) from e
+            results.append(torch.from_numpy((prob > self.slab['threshold']).astype(np.uint8)))
+        return results
+
+    def _run_inference(self, input_data, voxel_size: Optional[float] = None):
         """
         Main inference function that handles all combinations - Model Soup and/or TTA
         Now does LOGIT-LEVEL averaging across TTA and models, then softmax once.
+        voxel_size (Å/px of input_data) is only used, and required, by easymode slab networks.
         """
+        if self.slab:
+            return self._run_slab_inference(input_data, voxel_size)
+
         if self.sw is not None:
             self.sw_bs = self.sw
 
@@ -309,14 +345,17 @@ class Predictor:
 
         return results
 
-    def predict(self, input_data):
+    def predict(self, input_data, voxel_size: Optional[float] = None):
         """Run Prediction from an Input Tomogram.
         Args:
             input_data (torch.Tensor or np.ndarray): Input tomogram of shape [Z, Y, X]
+            voxel_size (float, optional): Its voxel size in Å. Required for easymode slab networks.
         Returns:
             Predicted segmentation mask of shape [Z, Y, X]
         """
-        
+        if self.slab and voxel_size is None:
+            raise ValueError("easymode slab networks need the tomogram's voxel_size.")
+
         is_numpy = False
         if isinstance(input_data, np.ndarray):
             is_numpy = True
@@ -328,17 +367,19 @@ class Predictor:
         ])
         input_data = pre_transforms(input_data)
 
-        input_data = input_data.unsqueeze(0).to(self.device)
+        input_data = input_data.unsqueeze(0)
+        if not self.slab:   # slab networks move only their tiles to the GPU
+            input_data = input_data.to(self.device)
 
         try:
-            pred = self._run_inference(input_data)[0]
+            pred = self._run_inference(input_data, voxel_size)[0]
         except BaseException as e:
             if not self._is_cuda_oom(e):
                 raise
             print('[WARNING] CUDA out of memory. Falling back to CPU assembly/averaging.')
             self._clear_cuda()
             self._set_cpu_assembly_mode(True)  
-            pred = self._run_inference(input_data)[0]
+            pred = self._run_inference(input_data, voxel_size)[0]
 
         if is_numpy:
             pred = pred.cpu().numpy()
@@ -374,10 +415,10 @@ class Predictor:
             if skippedRunIDs:
                 self._print(f"Warning: skipping runs with no voxel spacing {voxel_spacing}: {skippedRunIDs}")
 
-        mvs = getattr(self, 'model_voxel_size', None)
+        mvs = self.model_voxel_size
         if mvs and abs(float(voxel_spacing) - float(mvs)) > 0.05 * float(mvs):
             self._print(
-                f"[WARNING] This model was trained at {mvs} Å/px but the tomograms are at "
+                f"[WARNING] This model expects tomograms at {mvs} Å/px but they are at "
                 f"{voxel_spacing} Å/px. Results are usually much better at the training voxel size "
                 f"(e.g. --tomo-uri <algorithm>@{mvs})."
             )
@@ -392,16 +433,16 @@ class Predictor:
         if self.rank == 0: self.save_parameters(tomo_algorithm, voxel_spacing, seg_info)
 
         # Determine Input Crop Size.
-        if self.input_dim is None:
+        if self.input_dim is None and not self.slab:
             self.input_dim = dataio.get_input_dimensions(self.test_dataset, self.dim_in)
         
         # Main Loop for Inference
         for data in tqdm(self.test_loader, desc=f"Segmenting Tomograms on GPU: {self.device}"):
             
-            # Run inference on the tomogram
-            tomogram = data['image'].to(self.device)
+            # Run inference on the tomogram (slab networks move only their tiles to the GPU)
+            tomogram = data['image'] if self.slab else data['image'].to(self.device)
             try:
-                preds = self._run_inference(tomogram)
+                preds = self._run_inference(tomogram, voxel_spacing)
             except BaseException as e:
                 # If the error is not a CUDA out-of-memory error, re-raise it
                 if not self._is_cuda_oom(e):
@@ -409,7 +450,7 @@ class Predictor:
                 print('[WARNING] CUDA out of memory. Falling back to CPU.')
                 self._clear_cuda()
                 self._set_cpu_assembly_mode(True) 
-                preds = self._run_inference(tomogram)
+                preds = self._run_inference(tomogram, voxel_spacing)
             
             # Write the Prediction to the corresponding runs
             for i in range(len(preds)):
@@ -483,11 +524,11 @@ class Predictor:
                 'configs': self.model_config,
                 'weights': self.model_weights
             },
-            'parameters': {
-                'sw_bs': self.sw_bs,
-                'overlap': self.overlap,
-                'ntta': self.ntta
-            },
+            'parameters': (
+                {'tile_bs': self.sw_bs, 'ntta': self.ntta, 'threshold': self.slab['threshold']}
+                if self.slab else
+                {'sw_bs': self.sw_bs, 'overlap': self.overlap, 'ntta': self.ntta}
+            ),
             "outputs": {
                 "seg_name": seg_info[0],
                 "seg_user_id": seg_info[1],
@@ -518,7 +559,7 @@ class _JobSpec:
     model_weights: Union[str, List[str]]
     sw_bs: int
     overlap: float
-    ntta: int
+    ntta: Optional[int]
     compile_model: bool
 
     runIDs: List[str]
@@ -596,7 +637,7 @@ class MultiGpuPredictor:
         model_weights: Union[str, List[str]],
         sw_bs: int = 4,
         overlap: float = 0.5,
-        ntta: int = 4,
+        ntta: Optional[int] = None,
         device: Optional[str] = None,  # ignored; we choose per-process cuda device
         compile_model: bool = False,
     ):
