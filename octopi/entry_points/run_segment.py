@@ -92,6 +92,13 @@ def cli(config, tomo_uri,
         --seg-uri predictions:octopi/1
 
     \b
+      # Segment with a pretrained easymode network (GPL-3.0; downloaded and converted locally)
+      octopi segment -c config.json \\
+        --tomo-uri wbp@10.0 \\
+        --model-weights easymode:ribosome \\
+        --seg-uri ribosome:easymode/1
+
+    \b
       # Segment with model ensemble (comma-separated)
       octopi segment -c config.json \\
         --tomo-uri wbp@10.0 \\

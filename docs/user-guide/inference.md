@@ -110,6 +110,43 @@ In development! Only one pre-trained model is available. More to come.
 
     💡 - See the [model card](https://huggingface.co/biohub/octopi) for the full list of available checkpoints.
 
+### Pretrained easymode networks
+
+octopi can also run the native 3D networks from [easymode](https://github.com/mgflast/easymode)
+(Mart G. F. Last), without installing TensorFlow. Pass `easymode:<feature>` as `--model-weights`:
+
+```bash
+octopi segment \
+    --config config.json \
+    --tomo-uri wbp@10.0 \
+    --model-weights easymode:ribosome \
+    --seg-uri ribosome:easymode/1
+```
+
+On first use the network is downloaded from the author's Hugging Face repo
+([`mgflast/easymode-v2`](https://huggingface.co/mgflast/easymode-v2)), converted to PyTorch, and
+cached; later runs reuse the converted copy and update it when easymode publishes a new version.
+
+| Feature | Alias |
+|---|---|
+| Ribosome | `easymode:ribosome` |
+| Microtubule | `easymode:microtubule` |
+| TRiC | `easymode:tric` |
+
+- Pin a version with `easymode:<feature>/<version>`, e.g. `easymode:ribosome/sv3-3d`.
+- The networks were trained on 10 Å tomograms, so segment at `@10.0`.
+- Each network predicts one class, labelled with the feature name (`ribosome`, `microtubule`,
+  `tric`). If the matching CoPick object has a different name, run `octopi localize` with
+  `--label 1 --pick-objects <name>`.
+- easymode's other features are published only in the Ais `.scnm` format, which octopi does not run.
+
+!!! warning "License"
+
+    The easymode networks are licensed **GPL-3.0** by their author, separately from octopi (MIT).
+    octopi does not bundle or redistribute them: they are downloaded from the author's repo and
+    converted on your machine. If you share the converted weights, they remain GPL-3.0. Please
+    [cite easymode](https://www.biorxiv.org/content/10.64898/2026.05.19.726344v1) if you use them.
+
 ---
 
 ## Localization 

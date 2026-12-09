@@ -23,7 +23,8 @@ def inference_model_parameters():
     def decorator(f):
         f = click.option("-mw", "--model-weights", type=str, required=True,
                         help="Path to the model weights file, or a pretrained checkpoint alias "
-                             "(e.g. 'tomogram-boundary') to auto-download from the Hugging Face Hub")(f)
+                             "(e.g. 'tomogram-boundary') to auto-download from the Hugging Face Hub, or "
+                             "'easymode:<feature>' (e.g. 'easymode:ribosome') for a pretrained easymode network")(f)
         f = click.option("-mc", "--model-config", type=str, required=False, default=None,
                         help="Path to the model configuration file. Omit when --model-weights is a "
                              "Hugging Face checkpoint alias; its config is bundled and downloaded automatically")(f)

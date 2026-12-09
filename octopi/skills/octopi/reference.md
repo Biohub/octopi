@@ -44,7 +44,7 @@ here disagrees with `--help` on the installed version, `--help` is correct.
 ## segment
 - `*-c/--config` · `-uri/--tomo-uri` [wbp@10.0] · `-runs/--run-ids` (default: all runs)
 - `-mc/--model-config` (leave out for HF aliases) · `*-mw/--model-weights` (path, comma list, or alias
-  such as `tomogram-boundary`)
+  such as `tomogram-boundary`, or `easymode:<feature>[/<version>]` such as `easymode:ribosome`)
 - `-suri/--seg-uri` [predict:octopi/1] · `-swbs/--sliding-window-batch-size` [4] · `-o/--overlap` [0.5] ·
   `-ntta/--ntta` [4] (test-time augmentations)
 

@@ -75,6 +75,9 @@ STEP 3 — segment
   --model-weights also accepts a pretrained checkpoint alias (e.g. 'tomogram-boundary') to
   auto-download from the biohub/octopi Hugging Face Hub repo — in that case omit
   --model-config, since its config is bundled and downloaded automatically.
+  'easymode:<feature>' (easymode:ribosome, easymode:microtubule, easymode:tric) runs a pretrained
+  easymode network (GPL-3.0, downloaded from its author's repo and converted locally); also omit
+  --model-config, and use tomograms at 10 Å (e.g. --tomo-uri wbp@10.0).
   GPU-intensive — always suggest rather than run unless the user explicitly asks.
   Key params: --config, --model-config, --model-weights, --tomo-uri (tomo URI), --seg-uri (seg URI)
 

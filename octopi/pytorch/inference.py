@@ -172,6 +172,8 @@ class Predictor:
         self.Nclass = current_modelconfig['model']['num_classes']     
         self.dim_in = current_modelconfig['model']['dim_in']
         self.input_dim = None
+        # Pretrained networks (e.g. easymode) record the voxel size they were trained at.
+        self.model_voxel_size = current_modelconfig['model'].get('voxel_size')
 
         # Print a message if Model Soup is Enabled
         if self.apply_modelsoup:
@@ -371,6 +373,14 @@ class Predictor:
 
             if skippedRunIDs:
                 self._print(f"Warning: skipping runs with no voxel spacing {voxel_spacing}: {skippedRunIDs}")
+
+        mvs = getattr(self, 'model_voxel_size', None)
+        if mvs and abs(float(voxel_spacing) - float(mvs)) > 0.05 * float(mvs):
+            self._print(
+                f"[WARNING] This model was trained at {mvs} Å/px but the tomograms are at "
+                f"{voxel_spacing} Å/px. Results are usually much better at the training voxel size "
+                f"(e.g. --tomo-uri <algorithm>@{mvs})."
+            )
 
         # Create Dataloader for the Copick Config and RunIDs
         self.test_loader, self.test_dataset = dataio.create_predict_dataloader(
