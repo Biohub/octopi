@@ -128,7 +128,8 @@ class KerasGraphNet(nn.Module):
                 if t in _CONV:
                     Conv = nn.Conv2d if n == 2 else nn.Conv3d
                     pad = [k // 2 for k in spec["kernel"]] if spec["padding"] == "same" else 0
-                    self.layers[name] = Conv(cin[0], spec["filters"], spec["kernel"], padding=pad, bias=spec["bias"])
+                    self.layers[name] = Conv(cin[0], spec["filters"], spec["kernel"], stride=spec["strides"],
+                                             padding=pad, bias=spec["bias"])
                 else:
                     Deconv = nn.ConvTranspose2d if n == 2 else nn.ConvTranspose3d
                     self.layers[name] = Deconv(cin[0], spec["filters"], spec["kernel"], stride=spec["strides"], bias=spec["bias"])
@@ -274,17 +275,23 @@ class EasymodeAisNet(nn.Module):
         lo, hi = self.z_margins
         if nz < self.depth:
             raise ValueError(f"2.5d model needs at least {self.depth} slices per window, got {nz}.")
-        # windows[b, j] = slices j .. j+depth-1, predicting slice j + lo; a view, so no copy here
+        # windows[i, j] = slices j .. j+depth-1 of batch entry i, predicting slice j + lo. A view:
+        # only one network call's worth of slices is ever copied (merging the batch and slice axes
+        # with a reshape would copy all of them, depth times the window).
         windows = x[:, 0].unfold(1, self.depth, 1)  # (B, Z-depth+1, Y, X, depth)
         n = windows.shape[1]
-        flat = windows.reshape(b * n, ny, nx, self.depth)
-        out = x.new_zeros((b * n, 1, ny, nx))
+        z = x.new_zeros((b, 1, nz, ny, nx))
         step = max(1, int(self.slices_per_call))
         for s in range(0, b * n, step):
-            chunk = flat[s:s + step].permute(0, 3, 1, 2).contiguous()  # (N, depth, Y, X): slices as channels
-            out[s:s + step] = self.net(chunk).to(out.dtype)
-        z = x.new_zeros((b, 1, nz, ny, nx))
-        z[:, 0, lo:lo + n] = out.view(b, n, ny, nx)
+            e = min(s + step, b * n)
+            # the call's slices, in (entry, slice) order, may span consecutive batch entries
+            parts = [(i, max(s - i * n, 0), min(e - i * n, n)) for i in range(s // n, (e - 1) // n + 1)]
+            chunk = torch.cat([windows[i, j0:j1].permute(0, 3, 1, 2) for i, j0, j1 in parts])  # slices as channels
+            y = self.net(chunk)[:, 0].to(z.dtype)  # (N, Y, X)
+            k = 0
+            for i, j0, j1 in parts:
+                z[i, 0, lo + j0:lo + j1] = y[k:k + j1 - j0]
+                k += j1 - j0
         return z
 
     def forward(self, x):

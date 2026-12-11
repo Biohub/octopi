@@ -194,19 +194,33 @@ def _select_slice_graph(depth, channel):
     return net
 
 
-def test_25d_slices_are_channels_centred_on_the_output_slice():
+@pytest.mark.parametrize("slices_per_call", [1, 3, 4, 100])  # 4: calls span two batch entries
+def test_25d_slices_are_channels_centred_on_the_output_slice(slices_per_call):
     depth = 6
     lo = depth // 2
     x = torch.randn(2, 1, 11, 5, 4)
     for c in (0, lo, depth - 1):
         net = _select_slice_graph(depth, c).eval()
-        net.slices_per_call = 3  # exercises the chunked loop
+        net.slices_per_call = slices_per_call  # exercises the chunked loop
         with torch.no_grad():
             z = net.foreground_logit(x)
         n = 11 - depth + 1
         # output slice j (j in [lo, lo+n)) sees input slices j-lo .. j-lo+depth-1 as channels 0..depth-1
         torch.testing.assert_close(z[:, 0, lo:lo + n], x[:, 0, c:c + n])
         assert torch.all(z[:, 0, :lo] == 0) and torch.all(z[:, 0, lo + n:] == 0)
+
+
+def test_strided_valid_conv_keeps_its_stride():
+    cfg = {"class_name": "Functional", "config": {"output_layers": [["out", 0, 0]], "layers": [
+        {"class_name": "InputLayer", "name": "in", "inbound_nodes": [], "config": {"batch_input_shape": [1, None, None, 2]}},
+        {"class_name": "Conv2D", "name": "out", "inbound_nodes": [[["in", 0, 0, {}]]],
+         "config": {"filters": 1, "kernel_size": [3, 3], "strides": [2, 2], "padding": "valid",
+                    "activation": "sigmoid", "use_bias": False}},
+    ]}}
+    net = KerasGraphNet(parse_keras_graph(cfg))
+    assert net.layers["out"].stride == (2, 2)
+    with torch.no_grad():
+        assert net(torch.randn(1, 2, 9, 7)).shape == (1, 1, 4, 3)  # Keras 'valid': (n - 3) // 2 + 1
 
 
 def test_scnm_configs_window_margins():
@@ -323,6 +337,121 @@ def test_tiled_runner_covers_every_voxel_once(family, ntta, window):
     runner.run(vol, tiled.Normalizer("none", vol), sink)
     assert torch.all(hits == 1)
     torch.testing.assert_close(out, torch.sigmoid(vol), atol=1e-6, rtol=0)
+
+
+class _FakeOOM(RuntimeError):
+    pass
+
+
+class _OOMOnce(_Identity):
+    """Identity network that raises a (fake) CUDA out-of-memory error on its ``fail_at``-th call."""
+
+    def __init__(self, fail_at):
+        super().__init__()
+        self.calls, self.fail_at = 0, fail_at
+
+    def foreground_logit(self, x):
+        self.calls += 1
+        if self.calls == self.fail_at:
+            raise _FakeOOM("CUDA out of memory (fake)")
+        return x.clone()
+
+
+_FLEXIBLE_WINDOW = {"roi": [32, 32, 32], "margin_lo": [4, 4, 4], "margin_hi": [4, 4, 4],
+                    "multiple": [1, 1, 1], "fixed": [False, False, False]}
+
+
+@pytest.mark.parametrize("batch_size", [3, 1])  # 3: the batch shrinks (same windows); 1: the window shrinks
+def test_tiled_runner_oom_retry_sends_each_core_once(monkeypatch, batch_size):
+    monkeypatch.setattr(tiled.TiledRunner, "_is_oom", lambda self, e: isinstance(e, _FakeOOM))
+    torch.manual_seed(0)
+    vol = torch.randn(37, 45, 29)
+    out = torch.full(vol.shape, -1.0)
+    hits = torch.zeros(vol.shape, dtype=torch.int32)
+    resets = []
+
+    def sink(z, y, x, p):
+        r = (slice(z, z + p.shape[0]), slice(y, y + p.shape[1]), slice(x, x + p.shape[2]))
+        out[r] = p
+        hits[r] += 1
+
+    def reset():
+        resets.append(1)
+        hits.zero_()
+
+    runner = tiled.TiledRunner(_OOMOnce(fail_at=3), _FLEXIBLE_WINDOW, "cpu", batch_size, tiled.tta_ops("ais", 1))
+    runner.run(vol, tiled.Normalizer("none", vol), sink, reset)
+    if batch_size > 1:
+        assert runner.batch_size == 1 and runner.roi_scale == [1.0] * 3 and not resets
+    else:
+        assert runner.roi_scale != [1.0] * 3 and resets == [1]
+    assert torch.all(hits == 1)
+    torch.testing.assert_close(out, torch.sigmoid(vol), atol=1e-6, rtol=0)
+
+
+def test_label_merger_revert_restores_earlier_claims():
+    m = tiled.LabelMerger((1, 1, 4), "cpu")
+    r = (slice(None),) * 3
+    m.update_binary(r, torch.tensor([[[0.9, 0.1, 0.1, 0.1]]]), 1)
+    before = m.labels.clone()
+    m.update_binary(r, torch.tensor([[[0.9, 0.9, 0.1, 0.9]]]), 2)
+    m.revert(2)
+    assert torch.equal(m.labels, before)
+
+
+def _tiled_soup_predictor(models, window):
+    cfg = {"model": {"window": window, "tta": "ais", "ntta": 1, "normalization": None}, "labels": {"x": 1}}
+    p = _predictor_with([cfg] * len(models))
+    p.models, p._tiled = models, [True] * len(models)
+    p.device = torch.device("cpu")
+    p._resident, p._force_cpu_assembly = True, False
+    p.ntta_requested, p.sw_bs, p.rank = None, 2, 0
+    return p
+
+
+def test_tiled_soup_oom_window_shrink_does_not_double_count(monkeypatch):
+    """A soup member whose run restarts with a smaller window must not add its early cores twice."""
+    monkeypatch.setattr(tiled.TiledRunner, "_is_oom", lambda self, e: isinstance(e, _FakeOOM))
+    torch.manual_seed(0)
+    vol = torch.randn(37, 45, 29)
+    p = _tiled_soup_predictor([_Identity(), _OOMOnce(fail_at=3)], _FLEXIBLE_WINDOW)
+    p.sw_bs = 1  # so the out-of-memory fallback has to shrink the window
+    labels = p._segment_volume(vol)
+    # mean of two sigmoid(vol) > 0.5  <=>  vol > 0 (double-counted cores would claim vol > -0.69);
+    # the per-model float16 buffer rounds sigmoid(vol) to 0.5 for |vol| < ~0.002, so skip those
+    clear = vol.abs() > 0.01
+    assert torch.equal(labels[clear], (vol[clear] > 0).to(torch.uint8))
+
+
+def test_octopi_soup_accumulates_inference_tensors():
+    """Averaging octopi models' logits (TTA on and off) must not update inference tensors in place."""
+    from octopi.pytorch.inference import Predictor
+    torch.manual_seed(0)
+    cfg = {"model": {"num_classes": 2, "dim_in": 8}, "labels": {"background": 0, "x": 1}}
+    p = _predictor_with([cfg, cfg])
+    p.models = [torch.nn.Conv3d(1, 2, 1).eval(), torch.nn.Conv3d(1, 2, 1).eval()]
+    p.device = p.acc_device = torch.device("cpu")
+    p._resident, p._force_cpu_assembly = True, False
+    p.sw_bs, p.overlap, p.rank = 1, 0.25, 0
+    vol = torch.randn(8, 8, 8)
+    for ntta in (1, 2):
+        p.ntta_requested = ntta
+        probs = Predictor._monai_probabilities(p, [0, 1], vol)
+        assert probs.shape == (2, 8, 8, 8)
+        torch.testing.assert_close(probs.sum(0), torch.ones(8, 8, 8))
+
+
+def test_publish_is_atomic_and_leaves_no_temp_files(tmp_path):
+    target = tmp_path / "config.yaml"
+    easymode_hub._publish(str(target), lambda tmp: open(tmp, "w").write("a: 1\n"))
+    with pytest.raises(OSError):
+        easymode_hub._publish(str(target), lambda tmp: (open(tmp, "w").write("partial"), _raise(OSError())))
+    assert target.read_text() == "a: 1\n"  # the failed write never replaced the published file
+    assert [f.name for f in tmp_path.iterdir()] == ["config.yaml"]
+
+
+def _raise(e):
+    raise e
 
 
 @pytest.mark.parametrize("roi_scale", [(1.0, 1.0, 1.0), (0.75, 0.75, 0.75), (0.5625, 0.5625, 0.5625)])

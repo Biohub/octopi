@@ -39,6 +39,27 @@ LICENSE_NOTICE = (
 )
 
 
+def _publish(path: str, write) -> None:
+    """Write ``path`` via ``write(tmp_path)`` and an atomic rename.
+
+    Concurrent jobs (e.g. a SLURM array resolving the same uncached network) each write their own
+    temporary file, so none can see a partial file or rename another job's file away. They all
+    produce the same content, so whichever rename lands last wins harmlessly.
+    """
+    import uuid
+
+    # A unique name rather than tempfile.mkstemp, whose 0600 mode would hide a shared cache from
+    # the rest of the group: the file is created by ``write`` with the usual umask.
+    tmp = f"{path}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    try:
+        write(tmp)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+
+
 def _download(filename: str, cache_dir: str) -> str:
     from huggingface_hub import hf_hub_download
 
@@ -303,7 +324,7 @@ def resolve_easymode(spec: str, cache_dir: str, registry: Optional[dict] = None)
         if cached.get("timestamp") == timestamp and entry["weights"].endswith(".h5"):
             # same weights, older octopi config: rewrite the config only
             print(f"Updating the cached octopi config for easymode '{feature}' ({tag}).")
-            io.save_parameters_yaml(_model_config(feature, tag, entry), config_path)
+            _publish(config_path, lambda tmp: io.save_parameters_yaml(_model_config(feature, tag, entry), tmp))
             return weights_path, config_path
         if cached.get("timestamp") != timestamp:
             print(f"A newer easymode '{feature}' ({tag}) is available; updating the converted copy.")
@@ -312,9 +333,8 @@ def resolve_easymode(spec: str, cache_dir: str, registry: Optional[dict] = None)
     state, config = _convert(entry, feature, tag, cache_dir)
 
     os.makedirs(out_dir, exist_ok=True)
-    tmp = weights_path + ".tmp"
-    torch.save(state, tmp)
-    os.replace(tmp, weights_path)
-    io.save_parameters_yaml(config, config_path)
+    # Weights first: a reader trusts the cache only once config.yaml carries the new timestamp.
+    _publish(weights_path, lambda tmp: torch.save(state, tmp))
+    _publish(config_path, lambda tmp: io.save_parameters_yaml(config, tmp))
     print(f"Converted weights cached at {weights_path}")
     return weights_path, config_path

@@ -14,7 +14,9 @@ never trained on those output positions). This module runs such networks the sam
   full-volume probability map is ever held;
 * the window batch size is chosen from the measured memory of one window and the free GPU memory
   (never above the requested batch size); on CUDA out-of-memory the batch size, slices per call
-  and finally the window size shrink, so the same defaults work on small GPUs.
+  and finally the window size shrink, so the same defaults work on small GPUs. The run then
+  resumes at the first window whose core has not reached the sink (or starts over, if the window
+  itself shrank).
 
 It also holds the input preprocessing those networks expect (normalization, XY resampling) and
 the voxel-size tolerance check.
@@ -321,6 +323,8 @@ class TiledRunner:
         self.tta = tta
         self.roi_scale = [1.0, 1.0, 1.0]
         self._sized = False  # batch size not yet fitted to the measured memory of one window
+        self._plan_roi = None  # window size of the plan whose cores have been sent to the sink
+        self._next = 0  # index (in plan order) of the first window whose core is not yet sunk
 
     def _shrink(self) -> bool:
         """Lower memory use after an out-of-memory error. Returns False when nothing is left to lower."""
@@ -345,13 +349,20 @@ class TiledRunner:
             return True
         return False
 
-    def run(self, volume: torch.Tensor, normalizer: Normalizer, sink: Callable) -> None:
+    def run(self, volume: torch.Tensor, normalizer: Normalizer, sink: Callable,
+            reset: Optional[Callable[[], None]] = None) -> None:
         """Call ``sink(z0, y0, x0, prob)`` with the TTA-averaged foreground probability of every
-        window core (float32, on the compute device; cores at the far edge are cropped to the volume)."""
+        window core (float32, on the compute device; cores at the far edge are cropped to the volume).
+
+        Each core reaches the sink once: after a CUDA out-of-memory error the run resumes at the
+        first core not yet sunk. The exception is an error that forces a smaller window, whose cores
+        no longer line up with the old ones: the run then starts over, calling ``reset()`` first to
+        undo what the sink received. Without ``reset``, the sink must tolerate cores sent again
+        (e.g. by overwriting)."""
         benchmark = torch.backends.cudnn.benchmark
         torch.backends.cudnn.benchmark = True  # windows share one shape: let cuDNN pick its fastest kernels
         try:
-            self._run_with_retries(volume, normalizer, sink)
+            self._run_with_retries(volume, normalizer, sink, reset)
         finally:
             torch.backends.cudnn.benchmark = benchmark
 
@@ -368,12 +379,15 @@ class TiledRunner:
               f"running {fit} window(s) at a time (requested {self.batch_size}).")
         self.batch_size = fit
 
-    def _run_with_retries(self, volume, normalizer, sink):
+    def _is_oom(self, e: BaseException) -> bool:
+        return self.device.type == "cuda" and is_cuda_oom(e)
+
+    def _run_with_retries(self, volume, normalizer, sink, reset):
         while True:
             try:
-                return self._run(volume, normalizer, sink)
+                return self._run(volume, normalizer, sink, reset)
             except BaseException as e:  # noqa: B036 - re-raised below unless it is a CUDA OOM
-                if self.device.type != "cuda" or not is_cuda_oom(e):
+                if not self._is_oom(e):
                     raise
                 torch.cuda.empty_cache()
                 if not self._shrink():
@@ -381,11 +395,15 @@ class TiledRunner:
                         "CUDA out of memory even with one window, one slice per call and the smallest "
                         "window. Free GPU memory (other processes?) or run on a larger GPU."
                     ) from e
-                # cores already sent to the sink are recomputed and overwritten on the retry
 
-    def _run(self, volume, normalizer, sink):
+    def _run(self, volume, normalizer, sink, reset):
         plan = WindowPlan(volume.shape, self.window, self.roi_scale)
         self._roi = plan.roi
+        if plan.roi != self._plan_roi:
+            # new window size: cores already sunk belong to the old plan, so start over
+            if self._next > 0 and reset is not None:
+                reset()
+            self._plan_roi, self._next = plan.roi, 0
         az, ay, ax = plan.axes
         src = volume.device
         jobs = list(plan.windows())
@@ -393,7 +411,7 @@ class TiledRunner:
         # kernel search (benchmark mode), whose scratch memory would inflate the estimate.
         alone = 2 if self.device.type == "cuda" and not self._sized and len(jobs) > 1 else 0
         with torch.inference_mode(), inference_autocast(self.device):
-            b0 = 0
+            b0 = self._next  # resume after an out-of-memory error with the same plan
             while b0 < len(jobs):
                 measure = alone == 1
                 if measure:
@@ -422,6 +440,7 @@ class TiledRunner:
                     cx = min(ax.core, ax.n - x)
                     core = acc[i, 0, az.lo:az.lo + cz, ay.lo:ay.lo + cy, ax.lo:ax.lo + cx]
                     sink(z, y, x, core)
+                    self._next += 1
                 del x_in, acc, tiles
                 if measure:
                     self._fit_batch_size(torch.cuda.max_memory_allocated(self.device), baseline)
@@ -451,3 +470,8 @@ class LabelMerger:
 
     def update_binary(self, region, prob: torch.Tensor, label: int) -> None:
         self.update(region, prob > 0.5, label)
+
+    def revert(self, label: int) -> None:
+        """Undo every claim of ``label``. Each label group owns its labels, so this restores the
+        map to its state before that group ran (used when a tiled run restarts after an OOM)."""
+        self.labels[self.labels == label] = 0

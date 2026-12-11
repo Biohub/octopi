@@ -236,11 +236,18 @@ class Predictor:
         self._resident = self.legacy
         if not self.legacy and self.device.type == 'cuda':
             n_bytes = sum(p.numel() * p.element_size() for m in self.models for p in m.parameters())
-            total = torch.cuda.get_device_properties(self.device).total_memory
-            if n_bytes < 0.15 * total:
-                for m in self.models:
-                    m.to(self.device)
-                self._resident = True
+            free, _ = torch.cuda.mem_get_info(self.device)  # free, not total: the GPU may be shared
+            if n_bytes < 0.15 * free:
+                try:
+                    for m in self.models:
+                        m.to(self.device)
+                    self._resident = True
+                except BaseException as e:
+                    if not self._is_cuda_oom(e):
+                        raise
+                    for m in self.models:  # keep them on the CPU and move one at a time instead
+                        m.to('cpu')
+                    self._clear_cuda()
 
         # Set the Number of Classes and Input Dimensions - Assume All Models are the Same
         self.Nclass = current_modelconfig['model']['num_classes']     
@@ -434,8 +441,11 @@ class Predictor:
         factor = float(target) / float(nominal)
         return 1.0 if abs(factor - 1.0) < 0.05 else factor
 
-    def _tiled_probability(self, i, volume, normalizers, binned, sink):
-        """Run tiled model i over ``volume``; call ``sink(region, prob)`` with full-grid probabilities."""
+    def _tiled_probability(self, i, volume, normalizers, binned, sink, reset=None):
+        """Run tiled model i over ``volume``; call ``sink(region, prob)`` with full-grid probabilities.
+
+        A region can reach ``sink`` twice if a CUDA out-of-memory error forces a smaller window;
+        ``reset()`` is called before that happens (see ``TiledRunner.run``)."""
         cfg = self._configs[i]['model']
         model = self._acquire(i)
         try:
@@ -447,7 +457,8 @@ class Predictor:
             factor = self._xy_bin(i)
             if factor == 1.0:
                 runner.run(volume, normalizers[method], lambda z, y, x, p: sink(
-                    (slice(z, z + p.shape[0]), slice(y, y + p.shape[1]), slice(x, x + p.shape[2])), p))
+                    (slice(z, z + p.shape[0]), slice(y, y + p.shape[1]), slice(x, x + p.shape[2])), p),
+                    reset)
                 return
             nz, ny, nx = volume.shape
             out_yx = (max(1, int(round(ny / factor))), max(1, int(round(nx / factor))))
@@ -458,7 +469,7 @@ class Predictor:
 
             def to_small(z, y, x, p):
                 prob[z:z + p.shape[0], y:y + p.shape[1], x:x + p.shape[2]] = p.to(prob.device, torch.float16)
-            runner.run(small, normalizers[method], to_small)
+            runner.run(small, normalizers[method], to_small)  # overwrites: replayed cores are harmless
             for z0 in range(0, nz, 16):
                 up = tiled.upsample_xy(prob[z0:z0 + 16].to(self.device), (ny, nx)).clamp_(0, 1)
                 sink((slice(z0, z0 + up.shape[0]), slice(None), slice(None)), up)
@@ -466,6 +477,7 @@ class Predictor:
         finally:
             self._release(i)
 
+    @torch.inference_mode()  # the per-model logits are inference tensors, accumulated in place
     def _monai_probabilities(self, group, volume):
         """Class probabilities (C, Z, Y, X) of a group of octopi models (logits averaged, as in a soup)."""
         x = volume[None, None].to(self.device)
@@ -493,7 +505,7 @@ class Predictor:
         networks: probability > 0.5; multi-class octopi models: argmax is not background);
         unclaimed voxels are background."""
         soup_groups = any(len(g) > 1 for g in self._groups)
-        store = self._choose_store(volume.shape, 4 if soup_groups else 0)
+        store = self._choose_store(volume.shape, 6 if soup_groups else 0)  # soup: float32 sum + float16 model
         volume = volume.to(store, dtype=torch.float32)
         merger = tiled.LabelMerger(volume.shape, store)
         normalizers, binned = {}, {}
@@ -505,14 +517,21 @@ class Predictor:
                 (label,) = mapping.values()
                 if len(group) == 1:
                     self._tiled_probability(group[0], volume, normalizers, binned,
-                                            lambda r, p: merger.update_binary(r, p, label))
+                                            lambda r, p: merger.update_binary(r, p, label),
+                                            reset=lambda: merger.revert(label))
                 else:
+                    # Each model writes its own buffer (overwriting, so a run restarted after an
+                    # out-of-memory error cannot count a region twice), added to the sum once done.
                     acc = torch.zeros(volume.shape, dtype=torch.float32, device=store)
+                    cur = torch.zeros(volume.shape, dtype=torch.float16, device=store)
 
-                    def add(r, p):
-                        acc[r] += p.to(store)
+                    def put(r, p):
+                        cur[r] = p.to(store, torch.float16)
                     for i in group:
-                        self._tiled_probability(i, volume, normalizers, binned, add)
+                        self._tiled_probability(i, volume, normalizers, binned, put)
+                        for z0 in range(0, acc.shape[0], 16):
+                            acc[z0:z0 + 16] += cur[z0:z0 + 16]
+                    del cur
                     acc /= len(group)
                     for z0 in range(0, acc.shape[0], 16):
                         r = (slice(z0, z0 + 16), slice(None), slice(None))
