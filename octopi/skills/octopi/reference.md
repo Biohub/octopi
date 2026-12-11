@@ -44,9 +44,12 @@ here disagrees with `--help` on the installed version, `--help` is correct.
 ## segment
 - `*-c/--config` · `-uri/--tomo-uri` [wbp@10.0] · `-runs/--run-ids` (default: all runs)
 - `-mc/--model-config` (leave out for HF aliases) · `*-mw/--model-weights` (path, comma list, or alias
-  such as `tomogram-boundary`, or `easymode:<feature>[/<version>]` such as `easymode:ribosome`)
-- `-suri/--seg-uri` [predict:octopi/1] · `-swbs/--sliding-window-batch-size` [4] · `-o/--overlap` [0.5] ·
-  `-ntta/--ntta` [4] (test-time augmentations)
+  such as `tomogram-boundary`, or `easymode:<feature>[/<version>]` such as `easymode:ribosome`). A comma
+  list of models with the same labels is a soup (averaged); models for different labels are merged into
+  one multi-label segmentation (labels 1, 2, ... in list order; where models overlap, the one listed first wins)
+- `-suri/--seg-uri` [predict:octopi/1] · `-swbs/--sliding-window-batch-size` [4] · `-o/--overlap` [0.5]
+  (octopi models) · `-ntta/--ntta` [model default: 4 for octopi models, 2 for easymode] (test-time
+  augmentations)
 
 ## localize
 - `*-c/--config` · `-m/--method` [watershed|com] · `-suri/--seg-uri` [predict:octopi/1] ·

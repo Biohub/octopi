@@ -24,7 +24,9 @@ def inference_model_parameters():
         f = click.option("-mw", "--model-weights", type=str, required=True,
                         help="Path to the model weights file, or a pretrained checkpoint alias "
                              "(e.g. 'tomogram-boundary') to auto-download from the Hugging Face Hub, or "
-                             "'easymode:<feature>' (e.g. 'easymode:ribosome') for a pretrained easymode network")(f)
+                             "'easymode:<feature>' (e.g. 'easymode:ribosome') for a pretrained easymode network. "
+                             "Comma-separate several: models with the same labels are averaged (model soup), "
+                             "models for different targets are merged into one multi-label segmentation")(f)
         f = click.option("-mc", "--model-config", type=str, required=False, default=None,
                         help="Path to the model configuration file. Omit when --model-weights is a "
                              "Hugging Face checkpoint alias; its config is bundled and downloaded automatically")(f)
@@ -96,9 +98,11 @@ def inference_parameters():
         f = click.option('-swbs', "--sliding-window-batch-size", default=4, type=IntRange(min=1),
                         help="Batch size for sliding window inference")(f)
         f = click.option('--overlap', '-o', default=0.5, type=FloatRange(0.0, 1.0),
-                        help="Overlap fraction for sliding window inference")(f)
-        f = click.option('-ntta', '--ntta', default=4, type=IntRange(min=1),
-                        help="Number of test-time augmentations for inference")(f)
+                        help="Overlap fraction for sliding window inference (octopi models; easymode "
+                             "networks use easymode's own window overlap)")(f)
+        f = click.option('-ntta', '--ntta', default=None, type=IntRange(min=1),
+                        help="Number of test-time augmentations for inference. Default: each model's "
+                             "own (4 for octopi models, 2 for easymode networks, as in easymode)")(f)
         return f
     return decorator
 

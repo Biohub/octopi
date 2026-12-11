@@ -182,11 +182,20 @@ octopi segment -c config.json --tomo-uri wbp@10.0 \
   `--model-config a.yaml,b.yaml --model-weights a.pth,b.pth`.
 - Pretrained checkpoint: `--model-weights tomogram-boundary` downloads it from the `biohub/octopi`
   Hugging Face repo. **Leave out `--model-config`**, because the config is bundled with the checkpoint.
-- Pretrained easymode network: `--model-weights easymode:ribosome` (also `easymode:microtubule`,
-  `easymode:tric`; pin a version with `easymode:ribosome/sv3-3d`). These are GPL-3.0 networks from the
-  easymode project, downloaded from its author's repo and converted to PyTorch locally. Leave out
-  `--model-config`. They were trained at 10 Å, so use a `@10.0` tomogram URI. The output label is the
-  feature name (`ribosome`); if the CoPick object has a different name, pass `--label 1 --pick-objects <name>` to localize.
+- Pretrained easymode network: `--model-weights easymode:<feature>` for any feature in easymode's registry
+  (e.g. `easymode:ribosome`, `easymode:atp-synthase`, `easymode:membrane`, `easymode:mitochondrion`,
+  `easymode:cytoplasm`; `-` or `_` both work; pin a version with `easymode:ribosome/sv3-3d`). These are
+  GPL-3.0 networks from the easymode project, downloaded from its author's repo and converted to PyTorch
+  locally. Leave out `--model-config`. They were trained at ~10 Å: tomograms within ±3 Å (7–13 Å) are
+  used as is, others are refused, so pick a tomogram URI in that range. There is no ER network.
+- Several targets in one segmentation: comma-separate networks for *different* features, e.g.
+  `--model-weights easymode:ribosome,easymode:atp-synthase`. Labels are numbered 1, 2, ... in list
+  order (printed, and stored under `labels` in the segment log that localize reads); overlapping voxels
+  go to the network listed first (so list membranes before organelles, particles before compartments),
+  voxels none predicts above 0.5 stay background. Models with
+  identical labels are averaged (soup) instead.
+- localize after an easymode run: the object names are the feature names (`ribosome`, `atp-synthase`).
+  If the CoPick object is named differently, pass `--label <value> --pick-objects <name>`.
 - Before suggesting paths, check the actual file names in the user's training output directory
   (`ls`). Don't guess them.
 

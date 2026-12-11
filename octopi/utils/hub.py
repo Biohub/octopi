@@ -21,6 +21,9 @@ EASYMODE_PREFIX = "easymode:"
 
 
 def default_cache_dir() -> str:
+    """``$OCTOPI_CACHE_DIR`` if set, else ``octopi/cache`` inside the installed package."""
+    if os.environ.get("OCTOPI_CACHE_DIR"):
+        return os.path.expanduser(os.environ["OCTOPI_CACHE_DIR"])
     import octopi
 
     return os.path.join(os.path.dirname(os.path.abspath(octopi.__file__)), "cache")

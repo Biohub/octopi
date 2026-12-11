@@ -29,8 +29,23 @@ import torch.nn.functional as F
 KERAS_GN_EPS = 1e-3
 
 
+class _GroupNorm(nn.GroupNorm):
+    """GroupNorm that stays in float16 under autocast.
+
+    Autocast runs group_norm in float32, which doubles the memory of every normalized activation
+    of this (memory-bound) network. PyTorch's half-precision group_norm kernel accumulates its
+    statistics in float32, so running it in float16 is numerically safe and halves that memory.
+    """
+
+    def forward(self, x):
+        if x.dtype == torch.float16:
+            with torch.autocast(device_type=x.device.type, enabled=False):
+                return F.group_norm(x, self.num_groups, self.weight.to(x.dtype), self.bias.to(x.dtype), self.eps)
+        return super().forward(x)
+
+
 def _group_norm(channels: int, groups: int) -> nn.GroupNorm:
-    return nn.GroupNorm(min(groups, channels), channels, eps=KERAS_GN_EPS)
+    return _GroupNorm(min(groups, channels), channels, eps=KERAS_GN_EPS)
 
 
 class _SamePadConv3d(nn.Conv3d):
@@ -45,9 +60,9 @@ class _SamePadConv3d(nn.Conv3d):
             s = self.stride[dim - 2]
             total = max((math.ceil(n / s) - 1) * s + k - n, 0)
             pads += [total // 2, total - total // 2]
-        if any(pads):
-            x = F.pad(x, pads)
-        return F.conv3d(x, self.weight, self.bias, self.stride, 0, self.dilation, self.groups)
+        if pads[0::2] == pads[1::2]:  # symmetric: let the convolution pad (no copy of x)
+            return F.conv3d(x, self.weight, self.bias, self.stride, tuple(pads[4::-2]), self.dilation, self.groups)
+        return F.conv3d(F.pad(x, pads), self.weight, self.bias, self.stride, 0, self.dilation, self.groups)
 
 
 class ResBlock(nn.Module):
@@ -65,10 +80,10 @@ class ResBlock(nn.Module):
             self.skip_norm = None
 
     def forward(self, x):
-        y = F.relu(self.norm1(self.conv1(x)))
+        y = F.relu(self.norm1(self.conv1(x)), inplace=True)
         y = self.norm2(self.conv2(y))
         skip = x if self.skip_conv is None else self.skip_norm(self.skip_conv(x))
-        return F.relu(y + skip)
+        return F.relu(y.add_(skip), inplace=True)
 
 
 class EncoderLevel(nn.Module):
@@ -86,7 +101,7 @@ class EncoderLevel(nn.Module):
 
     def forward(self, x):
         if self.down is not None:
-            x = F.relu(self.down_norm(self.down(x)))
+            x = F.relu(self.down_norm(self.down(x)), inplace=True)
         return self.res(x)
 
 
@@ -98,7 +113,7 @@ class DecoderLevel(nn.Module):
         self.res = ResBlock(out_ch + skip_ch, out_ch, groups)
 
     def forward(self, x, skip):
-        x = F.relu(self.up_norm(self.up(x)))
+        x = F.relu(self.up_norm(self.up(x)), inplace=True)
         return self.res(torch.cat([x, skip], dim=1))
 
 
