@@ -105,19 +105,24 @@ def train(data_generator, loss_function, batch_size = 16,
 
 def segment(config, model_weights, model_config = None,
             tomo_uri = 'wbp@10.0', seg_uri = 'predict:octopi/1',
-            run_ids = None, batch_size = 1, swbs = 4, overlap = 0.5, ntta = 4):
+            run_ids = None, batch_size = 1, swbs = 4, overlap = 0.5, ntta = None):
     """
     Segment a Dataset using a Trained Model or Ensemble of Models
 
     Args:
         config (str): Path to the Copick Config File
-        model_weights (str, list): The path to the model weights, a pretrained checkpoint alias, or a list of these for ensemble prediction
+        model_weights (str, list): The path to the model weights, a pretrained checkpoint alias
+            (e.g. "tomogram-boundary" or "easymode:ribosome"), or a list of these. Models with
+            identical labels are averaged (model soup); models with different labels are each run
+            and merged into one multi-label segmentation (labels numbered 1, 2, ... in list order;
+            where models overlap, the one listed first wins)
         model_config (str, list): The model configuration or a list of model configurations. May be omitted when model_weights is a checkpoint alias
         tomo_uri (str): Tomogram URI in the form "algorithm@voxel_size", e.g. "wbp@10.0"
         seg_uri (str): Segmentation output URI in the form "name:user_id/session_id", e.g. "predict:octopi/1"
         swbs (int): The sliding window batch size for inference
         overlap (float): The overlap between sliding windows for inference
-        ntta (int): The number of test-time augmentations for inference
+        ntta (int): The number of test-time augmentations for inference. None (default) uses each
+            model's own default: 4 for octopi models, 2 for easymode networks (easymode's default)
         run_ids (list): The list of run IDs to use for segmentation
     """
 

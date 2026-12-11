@@ -41,6 +41,7 @@ dependencies = [
     "kaleido",
     "requests",
     "huggingface_hub",
+    "h5py",
     "submitit",
     "torch-ema",
     "matplotlib",

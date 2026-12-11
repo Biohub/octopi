@@ -15,8 +15,15 @@ KNOWN_MODELS = {
     "tomogram-boundary": "tomogram-boundary",
 }
 
+# '--model-weights easymode:<feature>[/<version>]' pulls a pretrained easymode network from its
+# author's Hugging Face repo and converts it locally (see octopi.utils.easymode_hub).
+EASYMODE_PREFIX = "easymode:"
+
 
 def default_cache_dir() -> str:
+    """``$OCTOPI_CACHE_DIR`` if set, else ``octopi/cache`` inside the installed package."""
+    if os.environ.get("OCTOPI_CACHE_DIR"):
+        return os.path.expanduser(os.environ["OCTOPI_CACHE_DIR"])
     import octopi
 
     return os.path.join(os.path.dirname(os.path.abspath(octopi.__file__)), "cache")
@@ -32,10 +39,16 @@ def _resolve_one(
             )
         return weights, config
 
+    if weights.startswith(EASYMODE_PREFIX):
+        from octopi.utils.easymode_hub import resolve_easymode
+
+        return resolve_easymode(weights[len(EASYMODE_PREFIX):], cache_dir)
+
     if weights not in KNOWN_MODELS:
         raise ValueError(
             f"'{weights}' is not a local file and not a known octopi checkpoint alias. "
-            f"Known aliases: {sorted(KNOWN_MODELS)}"
+            f"Known aliases: {sorted(KNOWN_MODELS)}, or '{EASYMODE_PREFIX}<feature>' for a "
+            f"pretrained easymode network (e.g. '{EASYMODE_PREFIX}ribosome')."
         )
 
     from huggingface_hub import snapshot_download

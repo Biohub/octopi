@@ -1,7 +1,7 @@
 from monai.losses import FocalLoss, TverskyLoss, DeepSupervisionLoss
 from octopi.utils import losses
 from octopi.models import (
-    Unet, SwinUNETR, DynUnet, SegResNet
+    Unet, SwinUNETR, DynUnet, SegResNet, EasymodeUNet, EasymodeAis
 )
 
 def get_model(architecture):
@@ -15,6 +15,10 @@ def get_model(architecture):
         model = DynUnet.myDynUNet()
     elif architecture == "SegResNet":
         model = SegResNet.mySegResNet()
+    elif architecture == "EasymodeUNet":
+        model = EasymodeUNet.myEasymodeUNet()
+    elif architecture == "EasymodeAis":
+        model = EasymodeAis.myEasymodeAis()
     else:
         raise ValueError(
             f"Model type {architecture} not supported!\n"
