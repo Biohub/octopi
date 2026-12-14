@@ -1,5 +1,5 @@
 from octopi.entry_points import common
-from typing import List
+from typing import List, Optional
 import rich_click as click
 
 def inference(
@@ -11,7 +11,7 @@ def inference(
     run_ids: List[str],
     swbs: int,
     overlap: float,
-    ntta: int
+    ntta: Optional[int] = None
     ):
     """
     Perform segmentation inference using a model on provided tomograms.
@@ -34,9 +34,11 @@ def inference(
     if isinstance(model_weights, list) and isinstance(model_config, list):
         if len(model_weights) != len(model_config):
             raise ValueError("Number of model weights and model configs must match for ensemble prediction.")
-        print("\nUsing Model Ensemble (Soup) Segmentation.")
-        print('Model Weights:', model_weights)
-        print('Model Configs:', model_config)
+    if isinstance(model_weights, list):
+        # Models with identical labels are averaged (soup); different targets are merged.
+        print(f"\nUsing {len(model_weights)} models: {model_weights}")
+        if model_config:
+            print('Model Configs:', model_config)
     else:
         print("Using Single Model Segmentation.")
 
@@ -69,9 +71,11 @@ def cli(config, tomo_uri,
     """
     Segment volumes using trained neural network models.
     
-    It supports both single model inference and model ensembles 
-    (model soups) for improved accuracy. Multi-GPU inference is automatically enabled when 
-    multiple GPUs are available.
+    It supports single models, model ensembles (model soups: several models with the same labels,
+    averaged) and multi-label segmentation (several models for different targets, merged into one
+    segmentation; labels are numbered 1, 2, ... in the order given, and where models overlap the
+    one listed first wins). Multi-GPU inference is
+    automatically enabled when multiple GPUs are available.
     
     The segmentation masks are saved as zarr arrays in your copick project, organized by 
     segmentation name, user ID, and session ID for easy tracking and comparison.
@@ -90,6 +94,21 @@ def cli(config, tomo_uri,
         --tomo-uri wbp@10.0 \\
         --model-weights tomogram-boundary \\
         --seg-uri predictions:octopi/1
+
+    \b
+      # Segment with a pretrained easymode network (GPL-3.0; downloaded and converted locally)
+      octopi segment -c config.json \\
+        --tomo-uri wbp@10.0 \\
+        --model-weights easymode:ribosome \\
+        --seg-uri ribosome:easymode/1
+
+    \b
+      # Several easymode networks merged into one multi-label segmentation
+      # (ribosome = 1, atp-synthase = 2)
+      octopi segment -c config.json \\
+        --tomo-uri wbp@10.0 \\
+        --model-weights easymode:ribosome,easymode:atp-synthase \\
+        --seg-uri picking:easymode/1
 
     \b
       # Segment with model ensemble (comma-separated)

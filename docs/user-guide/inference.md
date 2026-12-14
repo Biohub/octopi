@@ -110,6 +110,88 @@ In development! Only one pre-trained model is available. More to come.
 
     💡 - See the [model card](https://huggingface.co/biohub/octopi) for the full list of available checkpoints.
 
+### Pretrained easymode networks
+
+octopi can run the pretrained networks from [easymode](https://github.com/mgflast/easymode)
+(Mart G. F. Last) in PyTorch, without installing TensorFlow. Pass `easymode:<feature>` as
+`--model-weights` (no `--model-config` needed):
+
+```bash
+octopi segment \
+    --config config.json \
+    --tomo-uri wbp@10.0 \
+    --model-weights easymode:ribosome \
+    --seg-uri ribosome:easymode/1
+```
+
+On first use the network is downloaded from the author's Hugging Face repo
+([`mgflast/easymode-v2`](https://huggingface.co/mgflast/easymode-v2)), converted to PyTorch, and
+cached (in `octopi/cache`, or `$OCTOPI_CACHE_DIR` if set); later runs reuse the converted copy and
+update it when easymode publishes a new version.
+
+Every feature in easymode's registry can be used, both its native 3D networks (`.h5`) and those
+packaged for Ais (`.scnm`: 2.5D and 3D-slab networks). Write the feature with `-` or `_`
+(`easymode:atp-synthase` or `easymode:atp_synthase`). At the time of writing these are:
+
+| Kind | Features |
+|---|---|
+| Particles / filaments | `ribosome`, `atp-synthase`, `tric`, `proteasome`, `ferritin`, `vault`, `prohibitin`, `hfimpdh`, `npc`, `microtubule`, `actin`, `intermediate-filament`, `mip` |
+| Membranes / organelles | `membrane`, `mitochondrion`, `nuclear-envelope`, `nucleus`, `lipid-droplet`, `cytoplasm`, `chromatin`, `cytoplasmic-granule`, `mitochondrial-granule`, `ice-particle`, `void` |
+
+`easymode list` (or an unknown feature name, which prints the list) shows the current set.
+
+- Pin a version with `easymode:<feature>/<version>`, e.g. `easymode:ribosome/sv3-3d`.
+- The networks were trained on ~10 Å tomograms. Tomograms within ±3 Å of that (7–13 Å) are used
+  as they are; octopi refuses tomograms further off. Some networks work at a coarser XY pixel size
+  (e.g. 50 Å for `cytoplasm` and `mitochondrion`); octopi bins XY for them internally, as easymode
+  does.
+- octopi reproduces easymode's input normalization, tiling and test-time augmentation. By default
+  it uses easymode's 2 test-time augmentations; `--ntta` changes that.
+- Each network predicts one class, labelled with the feature name (`ribosome`, `atp-synthase`, ...).
+  If the matching CoPick object has a different name, run `octopi localize` with
+  `--label <value> --pick-objects <name>`.
+
+#### Several features in one segmentation
+
+List several networks to get one multi-label segmentation:
+
+```bash
+octopi segment \
+    --config config.json \
+    --tomo-uri wbp@10.0 \
+    --model-weights easymode:membrane,easymode:mitochondrion,easymode:cytoplasm \
+    --seg-uri organelles:easymode/1
+```
+
+- Labels are numbered `1, 2, ...` in the order the networks are listed (here membrane = 1,
+  mitochondrion = 2, cytoplasm = 3). The mapping is printed and saved in the segment log
+  (`<overlay>/logs/segment-<user>_<session>_<name>.yaml`, key `labels`), where `octopi localize`
+  reads it.
+- Where networks overlap, **the network listed first wins**: a voxel takes the label of the first
+  network that predicts it above 0.5. Voxels that no network predicts above 0.5 are background.
+  So list thin or small structures before the compartments that contain them: membranes before
+  mitochondria and cytoplasm, particles before organelles. In the example above, membrane voxels
+  stay membrane even where the mitochondrion network is also confident.
+- A voxel gets only one label. If you need the full extent of each feature, including where
+  features overlap, write particles and organelles to separate segmentations (two
+  `octopi segment` runs with different `--seg-uri`).
+- Networks run one after another on the same loaded tomogram, so GPU memory does not grow with
+  their number. For easymode networks, `--sliding-window-batch-size` is an upper limit: octopi
+  measures one window and runs as many at once as fit in free GPU memory. If a GPU still runs out
+  of memory, it lowers the batch, then the window size, and continues (8 GB GPUs work, just
+  more slowly).
+- Models with *identical* labels (e.g. two versions of the same network, or octopi checkpoints
+  trained on the same targets) are still averaged as a model soup; a soup can be one entry of a
+  multi-label run. octopi models (with `--model-config`) can be combined with easymode networks as
+  long as label names do not clash.
+
+!!! warning "License"
+
+    The easymode networks are licensed **GPL-3.0** by their author, separately from octopi (MIT).
+    octopi does not bundle or redistribute them: they are downloaded from the author's repo and
+    converted on your machine. If you share the converted weights, they remain GPL-3.0. Please
+    [cite easymode](https://www.biorxiv.org/content/10.64898/2026.05.19.726344v1) if you use them.
+
 ---
 
 ## Localization 

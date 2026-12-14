@@ -8,9 +8,10 @@ import torch.multiprocessing as mp
 from contextlib import nullcontext
 from dataclasses import dataclass
 from octopi.models import common
+from octopi.pytorch import tiled
 from octopi.utils import io
 from tqdm import tqdm
-import numpy as np
+import numpy as np, time
 
 from monai.transforms import (
     Compose, 
@@ -34,7 +35,7 @@ class Predictor:
                  model_weights: Union[str, List[str]],
                  sw_bs: int = 4,
                  overlap: float = 0.5,
-                 ntta: int = 4,
+                 ntta: Optional[int] = None,
                  device: Optional[str] = None,
                  rank: int = 0,
                  compile_model: bool = False,
@@ -46,7 +47,8 @@ class Predictor:
             config (str): Path to the Copick project configuration file.
             model_config (Union[str, List[str]]): Path(s) to the model configuration file(s).
             model_weights (Union[str, List[str]]): Path(s) to the model weight file(s).
-            ntta (int, optional): Number of test-time augmentations. Defaults to 4.
+            ntta (int, optional): Number of test-time augmentations. Defaults to None: each model's
+                own default (4 for octopi models; 2 for easymode networks, as in easymode).
             device (Optional[str], optional): Device to run inference on. Defaults to None, which selects 'cuda' if available.
             rank (int, optional): Rank of the current process for distributed inference. Defaults to 0.
         """
@@ -65,21 +67,32 @@ class Predictor:
         if num_gpus == 0:
             raise RuntimeError("No GPUs available.")
 
-        # Initialize TTA if enabled
-        max_ntta = 8
-        self.ntta = ntta
-        if self.ntta < 2: 
-            self.ntta = 1
-        elif self.ntta > max_ntta:
-            print(f'[WARNING] ntta={ntta} is greater than max supported {max_ntta}. Setting ntta={max_ntta}.')
-            self.ntta = max_ntta
-        self.create_tta_augmentations() 
-
         # Determine if Model Soup is Enabled
         if isinstance(model_weights, str):
             model_weights = [model_weights]
-        self.apply_modelsoup = len(model_weights) > 1
         self.model_weights = model_weights
+
+        # Handle Single Model Config or Multiple Model Configs
+        if isinstance(model_config, str):
+            model_config = [model_config] * len(model_weights)
+        elif len(model_config) != len(model_weights):
+            raise ValueError("Number of model configs must match number of model weights.")
+        self.model_config = model_config
+        self._configs = [io.load_yaml(c) for c in model_config]
+
+        # Models with the same labels are averaged (a model soup); models with different labels
+        # are each run and merged into one multi-label segmentation.
+        self._plan_label_groups()
+        self.apply_modelsoup = len(model_weights) > 1 and not self.multiclass
+        # Pretrained networks with their own window geometry (easymode) go through tiled
+        # inference; octopi models keep MONAI sliding-window inference.
+        self._tiled = ['window' in cfg['model'] for cfg in self._configs]
+        self.legacy = not self.multiclass and not any(self._tiled)
+
+        # Initialize TTA if enabled
+        self.ntta_requested = ntta
+        self.ntta = self._clamp_ntta(ntta if ntta is not None else self._configs[0]['model'].get('ntta', 4), 'octopi')
+        self.create_tta_augmentations() 
 
         # Sliding Window Inference Parameters
         self.sw_bs = sw_bs # sliding window batch size
@@ -91,13 +104,6 @@ class Predictor:
         self.acc_device = self.device
         print(f'Using device: {self.device}')
 
-        # Handle Single Model Config or Multiple Model Configs
-        if isinstance(model_config, str):
-            model_config = [model_config] * len(model_weights)
-        elif len(model_config) != len(model_weights):
-            raise ValueError("Number of model configs must match number of model weights.")
-        self.model_config = model_config            
-
         # Diagnostics
         self.rank = rank
         self.compile_model = compile_model
@@ -107,6 +113,7 @@ class Predictor:
     
         # Force CPU Assembly
         self._force_cpu_assembly = False
+        self.voxel_spacing = None  # set by batch_predict; predict() assumes the models' own
 
     def _is_cuda_oom(self, e: BaseException) -> bool:
         msg = str(e).lower()
@@ -132,10 +139,68 @@ class Predictor:
         if self.rank == 0:
             print(*args, **kwargs)        
 
+    @staticmethod
+    def _clamp_ntta(ntta: int, family: str) -> int:
+        max_ntta = tiled.TTA_MAX.get(family, 8)
+        if ntta < 2:
+            return 1
+        if ntta > max_ntta:
+            print(f'[WARNING] ntta={ntta} is greater than max supported {max_ntta}. Setting ntta={max_ntta}.')
+            return max_ntta
+        return ntta
+
+    def _model_name(self, i: int) -> str:
+        src = self._configs[i].get('source') or {}
+        if src.get('feature'):
+            return f"easymode:{src['feature']}/{src.get('version', '')}".rstrip('/')
+        return os.path.basename(str(self.model_weights[i]))
+
+    def _plan_label_groups(self):
+        """Group models by label set and number the merged output labels.
+
+        Models whose ``labels`` are identical form one group, averaged like a model soup. With a
+        single group the model labels are kept. With several groups, output labels are numbered
+        1, 2, ... in the order the models (and, within a model, its labels) are listed.
+        """
+        keys, self._groups = [], []
+        for i, cfg in enumerate(self._configs):
+            labels = cfg.get('labels') or {}
+            key = tuple(sorted(labels.items()))
+            if key in keys:
+                self._groups[keys.index(key)].append(i)
+            else:
+                keys.append(key)
+                self._groups.append([i])
+        self.multiclass = len(self._groups) > 1
+
+        self.labels = {}
+        self._label_maps = []  # per group: model class value -> output label
+        for group in self._groups:
+            labels = self._configs[group[0]].get('labels') or {}
+            mapping = {}
+            for name, value in sorted(labels.items(), key=lambda kv: kv[1]):
+                if value == 0 or name == 'background':
+                    continue
+                if name in self.labels:
+                    raise ValueError(
+                        f"Label '{name}' is predicted by two models with different label sets "
+                        f"({[self._model_name(i) for i in group]} and another). List models for the "
+                        f"same target together only if they have identical labels (a model soup)."
+                    )
+                out = int(value) if not self.multiclass else len(self.labels) + 1
+                self.labels[name] = out
+                mapping[int(value)] = out
+            self._label_maps.append(mapping)
+        if self.labels and max(self.labels.values()) > 255:
+            raise ValueError("A merged segmentation can hold at most 255 labels.")
+
     def _load_models(self, model_config: List[str], model_weights: List[str]):
         """Load a single model or multiple models for soup."""
         
         self.models = []
+        # Tiled / multi-label inference runs one model at a time: models wait on the CPU and are
+        # moved to the GPU while they run, unless all of them fit comfortably at once.
+        stage = self.device if self.legacy else torch.device('cpu')
         for i, (config_path, weights_path) in enumerate(zip(model_config, model_weights)):
 
             # Load the Model Config and Model Builder
@@ -152,9 +217,9 @@ class Predictor:
             
             # Load weights
             # state_dict = torch.load(weights_path, map_location=self.device, weights_only=True)
-            state_dict = torch.load(weights_path, map_location=self.device)
+            state_dict = torch.load(weights_path, map_location=stage)
             model.load_state_dict(state_dict)
-            model.to(self.device)
+            model.to(stage)
             model.eval()
 
             if self.compile_model and self.device.type == "cuda":
@@ -168,13 +233,38 @@ class Predictor:
         # For backward compatibility, also set self.model to the first model
         self.model = self.models[0]
 
+        self._resident = self.legacy
+        if not self.legacy and self.device.type == 'cuda':
+            n_bytes = sum(p.numel() * p.element_size() for m in self.models for p in m.parameters())
+            free, _ = torch.cuda.mem_get_info(self.device)  # free, not total: the GPU may be shared
+            if n_bytes < 0.15 * free:
+                try:
+                    for m in self.models:
+                        m.to(self.device)
+                    self._resident = True
+                except BaseException as e:
+                    if not self._is_cuda_oom(e):
+                        raise
+                    for m in self.models:  # keep them on the CPU and move one at a time instead
+                        m.to('cpu')
+                    self._clear_cuda()
+
         # Set the Number of Classes and Input Dimensions - Assume All Models are the Same
         self.Nclass = current_modelconfig['model']['num_classes']     
         self.dim_in = current_modelconfig['model']['dim_in']
         self.input_dim = None
+        # Pretrained networks (e.g. easymode) record the voxel size they were trained at.
+        self.model_voxel_sizes = [cfg['model'].get('voxel_size') for cfg in self._configs]
 
         # Print a message if Model Soup is Enabled
-        if self.apply_modelsoup:
+        if self.multiclass:
+            self._print(f'Multi-label segmentation: {len(self._groups)} targets from {len(self.models)} models. '
+                        f'Output labels: {self.labels}')
+            for group in self._groups:
+                if len(group) > 1:
+                    self._print(f'  Model soup for {list((self._configs[group[0]].get("labels") or {}))}: '
+                                f'{[self._model_name(i) for i in group]}')
+        elif self.apply_modelsoup:
             self._print(f'Model Soup is Enabled : {len(self.models)} models loaded for ensemble inference')
     
     @torch.inference_mode()
@@ -267,6 +357,8 @@ class Predictor:
             self.sw_bs = self.sw
 
         batch_size = input_data.shape[0]
+        if not self.legacy:
+            return [self._segment_volume(input_data[i, 0]) for i in range(batch_size)]
         results = []
 
         for sample_idx in range(batch_size):
@@ -307,6 +399,165 @@ class Predictor:
 
         return results
 
+    # -----------------------------------------------------------------------------------------
+    # Multi-label / tiled inference (easymode networks, or models for different targets)
+
+    def _model_ntta(self, i: int) -> int:
+        cfg = self._configs[i]['model']
+        n = self.ntta_requested if self.ntta_requested is not None else cfg.get('ntta', 4)
+        return self._clamp_ntta(n, cfg.get('tta', 'octopi'))
+
+    def _acquire(self, i: int):
+        model = self.models[i]
+        if not self._resident:
+            model.to(self.device)
+        return model
+
+    def _release(self, i: int):
+        if not self._resident:
+            self.models[i].to('cpu')
+            if self.device.type == 'cuda':
+                torch.cuda.empty_cache()
+
+    def _choose_store(self, shape, extra_bytes_per_voxel: int):
+        """Keep the full-size volumes (input, merged labels) on the GPU if they take less than
+        40% of its free memory; otherwise on the host, moving one window at a time."""
+        if self.device.type != 'cuda' or self._force_cpu_assembly:
+            return torch.device('cpu')
+        n = int(np.prod(shape))
+        free, _ = torch.cuda.mem_get_info(self.device)
+        need = n * (4 + 1 + extra_bytes_per_voxel)  # float32 input + uint8 labels
+        return self.device if need < 0.4 * free else torch.device('cpu')
+
+    def _xy_bin(self, i: int) -> float:
+        """XY downsampling factor for networks that process XY at a coarser pixel size."""
+        cfg = self._configs[i]['model']
+        target = cfg.get('processing_voxel_size_xy')
+        nominal = cfg.get('voxel_size')
+        if not target or not nominal:
+            return 1.0
+        # A tomogram within the voxel-size tolerance is treated as if it were at the model's
+        # voxel size (so resampling to the processing pixel size uses the nominal ratio).
+        factor = float(target) / float(nominal)
+        return 1.0 if abs(factor - 1.0) < 0.05 else factor
+
+    def _tiled_probability(self, i, volume, normalizers, binned, sink, reset=None):
+        """Run tiled model i over ``volume``; call ``sink(region, prob)`` with full-grid probabilities.
+
+        A region can reach ``sink`` twice if a CUDA out-of-memory error forces a smaller window;
+        ``reset()`` is called before that happens (see ``TiledRunner.run``)."""
+        cfg = self._configs[i]['model']
+        model = self._acquire(i)
+        try:
+            ops = tiled.tta_ops(cfg.get('tta', 'easymode-3d'), self._model_ntta(i))
+            method = cfg.get('normalization')
+            if method not in normalizers:
+                normalizers[method] = tiled.Normalizer(method, volume)
+            runner = tiled.TiledRunner(model, cfg['window'], self.device, self.sw_bs, ops)
+            factor = self._xy_bin(i)
+            if factor == 1.0:
+                runner.run(volume, normalizers[method], lambda z, y, x, p: sink(
+                    (slice(z, z + p.shape[0]), slice(y, y + p.shape[1]), slice(x, x + p.shape[2])), p),
+                    reset)
+                return
+            nz, ny, nx = volume.shape
+            out_yx = (max(1, int(round(ny / factor))), max(1, int(round(nx / factor))))
+            if out_yx not in binned:
+                binned[out_yx] = tiled.downsample_xy(volume, out_yx, self.device)
+            small = binned[out_yx]
+            prob = torch.zeros(small.shape, dtype=torch.float16, device=small.device)
+
+            def to_small(z, y, x, p):
+                prob[z:z + p.shape[0], y:y + p.shape[1], x:x + p.shape[2]] = p.to(prob.device, torch.float16)
+            runner.run(small, normalizers[method], to_small)  # overwrites: replayed cores are harmless
+            for z0 in range(0, nz, 16):
+                up = tiled.upsample_xy(prob[z0:z0 + 16].to(self.device), (ny, nx)).clamp_(0, 1)
+                sink((slice(z0, z0 + up.shape[0]), slice(None), slice(None)), up)
+            del prob
+        finally:
+            self._release(i)
+
+    @torch.inference_mode()  # the per-model logits are inference tensors, accumulated in place
+    def _monai_probabilities(self, group, volume):
+        """Class probabilities (C, Z, Y, X) of a group of octopi models (logits averaged, as in a soup)."""
+        x = volume[None, None].to(self.device)
+        acc = None
+        for i in group:
+            model = self._acquire(i)
+            try:
+                cfg = self._configs[i]['model']
+                self.Nclass, self.dim_in = cfg['num_classes'], cfg['dim_in']
+                self.ntta = self._model_ntta(i)
+                self.create_tta_augmentations()
+                if self.ntta > 1:
+                    logits = self._apply_tta_single_model(model, x)
+                else:
+                    logits = self._infer_adaptive(model, x)[0].to(self.acc_device, dtype=torch.float32)
+            finally:
+                self._release(i)
+            acc = logits if acc is None else acc.add_(logits)
+        del x
+        return torch.softmax(acc / len(group), dim=0)
+
+    def _segment_volume(self, volume: torch.Tensor) -> torch.Tensor:
+        """Segment one (Z, Y, X) volume: each label group runs in turn and is merged into a label
+        map. A voxel takes the label of the first group (in model order) that claims it (single-class
+        networks: probability > 0.5; multi-class octopi models: argmax is not background);
+        unclaimed voxels are background."""
+        soup_groups = any(len(g) > 1 for g in self._groups)
+        store = self._choose_store(volume.shape, 6 if soup_groups else 0)  # soup: float32 sum + float16 model
+        volume = volume.to(store, dtype=torch.float32)
+        merger = tiled.LabelMerger(volume.shape, store)
+        normalizers, binned = {}, {}
+
+        for g, group in enumerate(self._groups):
+            mapping = self._label_maps[g]
+            t0 = time.time()
+            if all(self._tiled[i] for i in group):
+                (label,) = mapping.values()
+                if len(group) == 1:
+                    self._tiled_probability(group[0], volume, normalizers, binned,
+                                            lambda r, p: merger.update_binary(r, p, label),
+                                            reset=lambda: merger.revert(label))
+                else:
+                    # Each model writes its own buffer (overwriting, so a run restarted after an
+                    # out-of-memory error cannot count a region twice), added to the sum once done.
+                    acc = torch.zeros(volume.shape, dtype=torch.float32, device=store)
+                    cur = torch.zeros(volume.shape, dtype=torch.float16, device=store)
+
+                    def put(r, p):
+                        cur[r] = p.to(store, torch.float16)
+                    for i in group:
+                        self._tiled_probability(i, volume, normalizers, binned, put)
+                        for z0 in range(0, acc.shape[0], 16):
+                            acc[z0:z0 + 16] += cur[z0:z0 + 16]
+                    del cur
+                    acc /= len(group)
+                    for z0 in range(0, acc.shape[0], 16):
+                        r = (slice(z0, z0 + 16), slice(None), slice(None))
+                        merger.update_binary(r, acc[r], label)
+                    del acc
+            elif not any(self._tiled[i] for i in group):
+                probs = self._monai_probabilities(group, volume)
+                lut = torch.zeros(probs.shape[0], dtype=torch.uint8)
+                for value, out in mapping.items():
+                    lut[value] = out
+                lut = lut.to(probs.device)
+                for z0 in range(0, probs.shape[1], 16):
+                    p = probs[:, z0:z0 + 16]
+                    fg, idx = p[1:].max(dim=0)
+                    r = (slice(z0, z0 + p.shape[1]), slice(None), slice(None))
+                    merger.update(r, fg > p[0], lut[idx + 1])
+                del probs
+            else:
+                raise ValueError(
+                    f"Models {[self._model_name(i) for i in group]} predict the same labels but mix "
+                    f"easymode and octopi networks; a model soup must use one kind."
+                )
+            self._print(f'  {[self._model_name(i) for i in group]}: {time.time() - t0:.1f} s')
+        del binned, normalizers
+        return merger.labels
+
     def predict(self, input_data):
         """Run Prediction from an Input Tomogram.
         Args:
@@ -326,7 +577,9 @@ class Predictor:
         ])
         input_data = pre_transforms(input_data)
 
-        input_data = input_data.unsqueeze(0).to(self.device)
+        input_data = input_data.unsqueeze(0)
+        if self.legacy:
+            input_data = input_data.to(self.device)
 
         try:
             pred = self._run_inference(input_data)[0]
@@ -372,6 +625,12 @@ class Predictor:
             if skippedRunIDs:
                 self._print(f"Warning: skipping runs with no voxel spacing {voxel_spacing}: {skippedRunIDs}")
 
+        # Pretrained networks declare the voxel size they were trained at: tomograms within the
+        # tolerance are used as they are, anything further off is refused before any GPU work.
+        for i, mvs in enumerate(self.model_voxel_sizes):
+            tiled.check_voxel_size(voxel_spacing, mvs, self._model_name(i))
+        self.voxel_spacing = float(voxel_spacing)
+
         # Create Dataloader for the Copick Config and RunIDs
         self.test_loader, self.test_dataset = dataio.create_predict_dataloader(
             self.config, voxel_spacing, tomo_algorithm, runIDs, num_tomos_per_batch
@@ -386,10 +645,12 @@ class Predictor:
             self.input_dim = dataio.get_input_dimensions(self.test_dataset, self.dim_in)
         
         # Main Loop for Inference
+        t_read = time.time()
         for data in tqdm(self.test_loader, desc=f"Segmenting Tomograms on GPU: {self.device}"):
-            
-            # Run inference on the tomogram
-            tomogram = data['image'].to(self.device)
+            t_seg = time.time()
+
+            # Run inference on the tomogram (the tiled path decides itself where the volume lives)
+            tomogram = data['image'].to(self.device) if self.legacy else data['image']
             try:
                 preds = self._run_inference(tomogram)
             except BaseException as e:
@@ -402,6 +663,7 @@ class Predictor:
                 preds = self._run_inference(tomogram)
             
             # Write the Prediction to the corresponding runs
+            t_write = time.time()
             for i in range(len(preds)):
                 pred = preds[i].cpu().numpy()
                 run = self.root.get_run(data['runid'][i])
@@ -410,8 +672,15 @@ class Predictor:
                     userid, name, sessionid,
                     voxel_spacing
                 )
+            if not self.legacy:
+                self._print(f"{list(data['runid'])}: read {t_seg - t_read:.1f} s, segment {t_write - t_seg:.1f} s, "
+                            f"write {time.time() - t_write:.1f} s")
+            t_read = time.time()
 
         # Print completion message
+        if self.device.type == 'cuda':
+            peak = tiled.peak_memory_allocated(self.device) / 1024**3
+            self._print(f'Peak GPU memory allocated on {self.device}: {peak:.2f} GB')
         if self.rank == 0: print('✅ Predictions Complete!')
 
     def create_tta_augmentations(self):
@@ -468,7 +737,7 @@ class Predictor:
                 "tomo_alg": tomo_algorithm,
                 "voxel_size": voxel_size
             },
-            'labels': model_config['labels'],
+            'labels': self.labels if not self.legacy else model_config['labels'],
             'model': {
                 'configs': self.model_config,
                 'weights': self.model_weights
@@ -476,7 +745,7 @@ class Predictor:
             'parameters': {
                 'sw_bs': self.sw_bs,
                 'overlap': self.overlap,
-                'ntta': self.ntta
+                'ntta': self.ntta if self.legacy else [self._model_ntta(i) for i in range(len(self.models))]
             },
             "outputs": {
                 "seg_name": seg_info[0],
@@ -508,7 +777,7 @@ class _JobSpec:
     model_weights: Union[str, List[str]]
     sw_bs: int
     overlap: float
-    ntta: int
+    ntta: Optional[int]
     compile_model: bool
 
     runIDs: List[str]
@@ -586,7 +855,7 @@ class MultiGpuPredictor:
         model_weights: Union[str, List[str]],
         sw_bs: int = 4,
         overlap: float = 0.5,
-        ntta: int = 4,
+        ntta: Optional[int] = None,
         device: Optional[str] = None,  # ignored; we choose per-process cuda device
         compile_model: bool = False,
     ):
