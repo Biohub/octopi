@@ -46,6 +46,23 @@ octopi provides two main command-line interfaces:
 octopi
 ```
 
+### AI Coding Agents
+
+octopi ships a skill and MCP server for Claude Code, Codex, and other agents. Install the plugin from inside your agent session:
+
+```
+# Claude Code
+/plugin marketplace add Biohub/octopi
+/plugin install octopi@octopi
+```
+```bash
+# Codex
+codex plugin marketplace add Biohub/octopi
+codex plugin add octopi@octopi
+```
+
+Or set it up from the command line with `octopi agents install`. See the [agent guide](https://biohub.github.io/octopi/user-guide/claude-code-mcp/) for details.
+
 ## 📚 Documentation
 
 For detailed documentation, tutorials, CLI and API reference, visit our [documentation](https://biohub.github.io/octopi/).

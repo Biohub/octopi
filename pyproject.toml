@@ -74,6 +74,12 @@ octopi-slurm = "octopi.main:slurm_routines"
 path = "octopi/__init__.py"
 pattern = "__version__ = ['\"](?P<version>[^'\"]*)['\"]"
 
+# The skill's real files live in the agent plugin (.agents/plugins/octopi) so the plugin marketplaces
+# can serve them; octopi/skills/octopi is a symlink to it. An sdist drops that symlink, so copy the
+# files in explicitly or a wheel built from the sdist would ship without the skill.
+[tool.hatch.build.targets.sdist.force-include]
+".agents/plugins/octopi/skills/octopi" = "octopi/skills/octopi"
+
 [tool.hatch.metadata]
 allow-direct-references = true
 dependency-overrides = [

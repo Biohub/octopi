@@ -49,14 +49,42 @@ Once connected, you can describe what you want in plain language and Claude hand
 
 ## Setup
 
-Everything ships with octopi. One command sets up your agents:
+There are two ways to set up your agents. Both give you the same skill and MCP server; pick one.
+
+### Option 1: Install the plugin from inside your agent
+
+octopi publishes a plugin marketplace from its GitHub repository, so you can install without leaving your agent session and without copying anything into your home directory by hand.
+
+=== "Claude Code"
+
+    ```
+    /plugin marketplace add Biohub/octopi
+    /plugin install octopi@octopi
+    ```
+
+=== "Codex"
+
+    ```bash
+    codex plugin marketplace add Biohub/octopi
+    codex plugin add octopi@octopi
+    ```
+
+    Or run `/plugins` inside a Codex session and install **octopi** from the list.
+
+Update later with `/plugin marketplace update octopi` (Claude Code) or `codex plugin marketplace upgrade octopi` (Codex).
+
+The plugin starts the MCP server with the `octopi` command on your `PATH`, so octopi itself still needs to be installed (`pip install octopi`) in the environment you launch the agent from.
+
+### Option 2: Install with the octopi CLI
+
+Everything also ships with the Python package. One command sets up your agents:
 
 ```bash
 octopi agents install                    # for your user account (all projects)
 octopi agents install --target project   # only the current project
 ```
 
-This installs two things:
+Either way, this installs two things:
 
 - **The octopi skill.** A pair of Markdown files that teach the agent the octopi workflow: the step order, URI shorthand, which commands it may run, and an example for each step. It follows the open [Agent Skills](https://agentskills.io) format, so the same files work in Claude Code, Codex, and any other agent that supports skills.
 - **The octopi MCP server.** A small tool that lets an agent run octopi commands: it lists them, fetches their `--help`, and executes them. It's registered with Claude Code and, if the `codex` CLI is installed, with Codex.
@@ -79,6 +107,8 @@ Start a new agent session to pick up the changes. The skill activates automatica
     |------|-------------|----------------------|
     | Skill | `.claude/skills/octopi` | `.agents/skills/octopi` |
     | MCP server | `~/.claude.json` (global) or `./.mcp.json` (project) | `~/.codex/config.toml` via `codex mcp add` (user-level only) |
+
+    These paths apply to `octopi agents install`. A plugin install is managed by the agent's own plugin manager instead.
 
     For an agent that reads skills from another location, copy the skill folder there. It's just `SKILL.md` and `reference.md`. For any other MCP client, point it at `python -m octopi.mcp.server` (stdio).
 

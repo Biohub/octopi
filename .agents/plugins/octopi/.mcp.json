@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "octopi": {
+      "command": "octopi",
+      "args": ["mcp", "start"]
+    }
+  }
+}

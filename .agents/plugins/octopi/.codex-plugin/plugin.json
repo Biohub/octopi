@@ -1,0 +1,31 @@
+{
+  "name": "octopi",
+  "description": "Build, explain, and run octopi commands for 3D particle picking in cryo-electron tomography (cryo-ET) on CoPick projects.",
+  "author": {
+    "name": "Biohub"
+  },
+  "homepage": "https://biohub.github.io/octopi/",
+  "repository": "https://github.com/Biohub/octopi",
+  "license": "MIT",
+  "keywords": [
+    "cryo-et",
+    "particle-picking",
+    "copick",
+    "segmentation"
+  ],
+  "skills": "./skills",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "octopi",
+    "shortDescription": "3D particle picking for cryo-ET",
+    "longDescription": "Teaches the agent the octopi workflow on CoPick projects: create-targets, train, model-explore, segment, localize, evaluate, and extract. Requires the octopi Python package (pip install octopi) on your PATH.",
+    "developerName": "Biohub",
+    "category": "Research",
+    "capabilities": [],
+    "websiteURL": "https://biohub.github.io/octopi/",
+    "defaultPrompt": [
+      "Pick ribosomes in my CoPick project with octopi",
+      "Build an octopi model-explore command for wbp@10.0"
+    ]
+  }
+}

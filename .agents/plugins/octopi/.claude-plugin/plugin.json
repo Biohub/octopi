@@ -1,0 +1,12 @@
+{
+  "name": "octopi",
+  "description": "Build, explain, and run octopi commands for 3D particle picking in cryo-electron tomography (cryo-ET) on CoPick projects.",
+  "author": {
+    "name": "Biohub",
+    "url": "https://github.com/Biohub"
+  },
+  "homepage": "https://biohub.github.io/octopi/",
+  "repository": "https://github.com/Biohub/octopi",
+  "license": "MIT",
+  "keywords": ["cryo-et", "particle-picking", "copick", "segmentation"]
+}

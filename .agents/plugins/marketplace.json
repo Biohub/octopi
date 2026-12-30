@@ -1,0 +1,20 @@
+{
+  "name": "octopi",
+  "interface": {
+    "displayName": "octopi"
+  },
+  "plugins": [
+    {
+      "name": "octopi",
+      "source": {
+        "source": "local",
+        "path": "./.agents/plugins/octopi"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Research"
+    }
+  ]
+}
