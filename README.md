@@ -21,26 +21,32 @@ Our deep learning-based pipeline streamlines the training and execution of 3D au
 - **HPC Ready**: Built-in support for SLURM-based clusters
 - **Experiment Tracking**: Integrated MLflow support for monitoring training and optimization
 - **Dual Interface**: Use via command-line or Python API
+- **Agentic Support**: Drive the full workflow from Claude Code, Codex, and other AI coding agents with the bundled skill and MCP server
 
 ## 🚀 Quick Start
 
 ### Installation
 
-Octopi is availableon PyPI and can be installed using pip:
+Octopi is available on PyPI and can be installed using pip:
 ```bash
 pip install octopi
 ```
 
 ### Basic Usage
 
-octopi provides two main command-line interfaces:
+A particle picking run is a sequence of `octopi` subcommands on a [copick](https://github.com/copick/copick) project:
 
-```bash
-# Main CLI for training, inference, and data processing
-octopi
-```
+| Step | Command | What it does |
+|------|---------|--------------|
+| 1 | `octopi create-targets` | Turn picks or segmentations into training targets |
+| 2 | `octopi train` or `octopi model-explore` | Train one model, or search for the best architecture |
+| 3 | `octopi segment` | Predict segmentation masks on tomograms |
+| 4 | `octopi localize` | Convert the masks into particle coordinates |
+| 5 | `octopi evaluate` | Score the coordinates against ground truth |
 
-octopi ships a skill and MCP server for Claude Code, Codex, and other agents. See the [agent guide](https://biohub.github.io/octopi/user-guide/claude-code-mcp/) for details.
+The [quick start](https://biohub.github.io/octopi/getting-started/quickstart/) walks through each step with example commands.
+
+You can also let an AI coding agent build and run these commands for you. octopi ships a skill and MCP server for Claude Code, Codex, and other agents; see the [agent guide](https://biohub.github.io/octopi/user-guide/claude-code-mcp/) for setup.
 
 ## 📚 Documentation
 
