@@ -31,12 +31,6 @@ Octopi is availableon PyPI and can be installed using pip:
 pip install octopi
 ```
 
-⚠️ **Note**: One of the current dependencies is currently not working with pip 25.1. We recommend using pip 25.2 or higher,
-or [`uv pip`](https://docs.astral.sh/uv/pip/) when installing octopi.
-```bash
-pip install --upgrade "pip>=25.2"
-```
-
 ### Basic Usage
 
 octopi provides two main command-line interfaces:
@@ -46,22 +40,7 @@ octopi provides two main command-line interfaces:
 octopi
 ```
 
-### AI Coding Agents
-
-octopi ships a skill and MCP server for Claude Code, Codex, and other agents. Install the plugin from inside your agent session:
-
-```
-# Claude Code
-/plugin marketplace add Biohub/octopi
-/plugin install octopi@octopi
-```
-```bash
-# Codex
-codex plugin marketplace add Biohub/octopi
-codex plugin add octopi@octopi
-```
-
-Or set it up from the command line with `octopi agents install`. See the [agent guide](https://biohub.github.io/octopi/user-guide/claude-code-mcp/) for details.
+octopi ships a skill and MCP server for Claude Code, Codex, and other agents. See the [agent guide](https://biohub.github.io/octopi/user-guide/claude-code-mcp/) for details.
 
 ## 📚 Documentation
 
