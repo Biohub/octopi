@@ -71,7 +71,21 @@ octopi publishes a plugin marketplace from its GitHub repository, so you can ins
 
     Or run `/plugins` inside a Codex session and install **octopi** from the list.
 
-Update later with `/plugin marketplace update octopi` (Claude Code) or `codex plugin marketplace upgrade octopi` (Codex).
+To update later, refresh the marketplace and then the installed plugin. Run these in your shell, then start a new agent session:
+
+=== "Claude Code"
+
+    ```bash
+    claude plugin marketplace update octopi
+    claude plugin update octopi@octopi
+    ```
+
+=== "Codex"
+
+    ```bash
+    codex plugin marketplace upgrade octopi
+    codex plugin add octopi@octopi
+    ```
 
 The plugin starts the MCP server with the `octopi` command on your `PATH`, so octopi itself still needs to be installed (`pip install octopi`) in the environment you launch the agent from.
 
