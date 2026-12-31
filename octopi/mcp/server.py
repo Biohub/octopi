@@ -89,9 +89,16 @@ STEP 3 — segment
 STEP 4 — localize
   Convert segmentation probability maps to 3D particle coordinates using watershed or center-of-mass.
   This is a fast command — you can run it directly.
-  The watershed method uses a GPU automatically when one is available and the CPU otherwise;
-  the picks are identical either way, and there is no flag to choose. All --n-procs workers share
-  one GPU; if GPU memory runs out, that step falls back to CPU.
+  The watershed method uses all visible GPUs automatically and the CPU otherwise; the picks are
+  identical either way, and there is no flag to choose. --n-procs is the number of CPU workers,
+  spread evenly over the GPUs: use about 16 per GPU, with one CPU core each. GPU
+  memory needs no tuning: large volumes are processed in slabs, and a step that does not fit
+  runs on the CPU.
+  Large datasets (hundreds of tomograms or more): recommend several GPUs with about 16 CPU cores
+  each. On a SLURM cluster, write the user an sbatch script (e.g. --gpus=2 --cpus-per-task=32,
+  then `octopi localize ... --n-procs 32`) or have them
+  request an interactive GPU node and run the command there. Do not suggest octopi-slurm; it is
+  no longer supported.
   Key params: --config, --seg-uri (seg URI), --method, --pick-user-id, --pick-session-id
 
 STEP 5 (optional) — evaluate

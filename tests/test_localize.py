@@ -1,5 +1,6 @@
 """Tests for watershed localization on small synthetic label volumes."""
 import json
+import threading
 
 import numpy as np
 import pytest
@@ -7,7 +8,7 @@ import scipy.ndimage as ndi
 import torch
 from skimage.segmentation import watershed
 
-from octopi.extract import helpers, localize
+from octopi.extract import helpers, localize, scheduling
 
 SHAPE = (40, 56, 56)
 STAGES = {"crop", "opening", "edt", "max_filter", "watershed", "centroids"}
@@ -178,7 +179,7 @@ def same_picks(monkeypatch):
     """Check that both routes hand the watershed identical inputs and return identical picks."""
     tail = localize._watershed_centroids
 
-    def check(seg, *args, device="cpu"):
+    def check(seg, *args, device="cpu", budget=None):
         inputs = []
 
         def spy(dist, opened, local_max, offset, *rest):
@@ -189,7 +190,7 @@ def same_picks(monkeypatch):
         counters = {}
         expected = localize.extract_particle_centroids_via_watershed(seg, *args)
         got = localize.extract_particle_centroids_via_watershed_gpu(
-            seg, *args, device=device, counters=counters)
+            seg, *args, device=device, counters=counters, slot=scheduling.GpuSlot(budget=budget))
         assert got == expected  # exact, no tolerance
         assert len(inputs) in (0, 2)
         for a, b in zip(*inputs) if inputs else ():
@@ -270,7 +271,7 @@ def test_gpu_route_on_disconnected_spheres_and_random_masks(same_picks, device):
     # first cap 6: too short for radius 10, one doubling is enough
     ([((20, 28, 28), 10)], 4, {"cap_reached": 1, "cap_recomputed": 1}),
     # caps 3, 6, 12 are all too short for radius 16
-    ([((20, 28, 28), 16)], 1, {"cap_reached": 1, "cap_recomputed": 2, "cap_cpu_transform": 1}),
+    ([((20, 28, 28), 16)], 1, {"cap_reached": 1, "cap_recomputed": 2, "cpu_transform": 1}),
     # two merged particles, thicker together than one particle
     ([((20, 24, 24), 9), ((20, 27, 29), 9)], 6, {"cap_reached": 1, "cap_recomputed": 1}),
     ([((20, 24, 24), 9)], 9, {}),
@@ -281,11 +282,8 @@ def test_adaptive_cap(same_picks, particles, max_radius, expected, device):
     assert counters == expected
 
     # The size filter can drop these blobs, so also compare with the same caps and no size limit
-    def same_caps(mask, _, counters=None):
-        return helpers.adaptive_squared_distance_torch(mask, max_radius, counters)
-
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(localize, "adaptive_squared_distance_torch", same_caps)
+        patch.setattr(localize, "search_caps", lambda _: helpers.search_caps(max_radius))
         counters, picks = same_picks(seg, 1, 10, 0, 30, device=device)
     assert counters == expected and len(picks) >= 1
 
@@ -324,7 +322,7 @@ def test_gpu_route_timings():
     timings = {}
     localize.extract_particle_centroids_via_watershed_gpu(
         spheres(CASES["isolated"]), 1, 10, 3, 8, device="cpu", timings=timings)
-    assert set(timings) == STAGES | {"transfer"}
+    assert set(timings) == STAGES - {"max_filter"} | {"wait", "transfer", "edt_max_filter", "release"}
 
 
 def test_resolve_device(monkeypatch):
@@ -332,9 +330,12 @@ def test_resolve_device(monkeypatch):
     assert helpers.resolve_device("cpu") == helpers.resolve_device("auto") == "cpu"
     with pytest.raises(ValueError, match="available"):
         helpers.resolve_device("cuda")
+    assert helpers.select_gpus("auto") == helpers.select_gpus("cpu") == []
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
     assert [helpers.resolve_device(d) for d in ("auto", "cuda", "cuda:1")] == ["cuda", "cuda", "cuda:1"]
+    assert helpers.select_gpus("auto") == ["cuda:0", "cuda:1"]
+    assert (helpers.select_gpus("cuda"), helpers.select_gpus("cuda:1")) == (["cuda:0"], ["cuda:1"])
     for bad in ("cuda:2", "gpu", "cuda:x"):
         with pytest.raises(ValueError):
             helpers.resolve_device(bad)
@@ -344,8 +345,8 @@ def test_resolve_device(monkeypatch):
 def test_localize_command(tmp_path, device, monkeypatch):
     """`octopi localize` through its spawned pool, after CUDA was initialised in this process."""
     import octopi.workflows
-    # the command has no device flag; pin what its automatic detection resolves to
-    monkeypatch.setattr(octopi.workflows, "resolve_device", lambda _: device)
+    # the command has no device flag; pin what its automatic detection finds
+    monkeypatch.setattr(octopi.workflows, "select_gpus", lambda _: ["cuda:0"] if device == "cuda" else [])
     import copick
     import yaml
     from click.testing import CliRunner
@@ -378,8 +379,14 @@ def test_localize_command(tmp_path, device, monkeypatch):
     np.testing.assert_array_equal(picks, expected)
 
     log = yaml.safe_load((tmp_path / "overlay/logs/localize-octopi_1.yaml").read_text())
-    route = "cpu_route" if device == "cpu" else "gpu_route"
-    assert log["execution"] == {"device": device, "objects": {"ball": {route: 1}}}
+    execution = log["execution"]
+    gpus = execution.pop("gpus")
+    if device == "cuda":
+        assert gpus["cuda:0"].pop("slot_gb") > 0
+    assert gpus == ({} if device == "cpu" else {"cuda:0": {"workers": 1, "slots": 1}})
+    assert execution == {
+        "device": device, "workers": 1, "slabbed": 0, "cpu_fallbacks": 0,
+        "objects": {"ball": {"cpu_route" if device == "cpu" else "gpu_route": 1}}}
 
 
 def test_gpu_route_accepts_unlimited_max_radius():
@@ -389,3 +396,253 @@ def test_gpu_route_accepts_unlimited_max_radius():
     got = localize.extract_particle_centroids_via_watershed_gpu(seg, 1, 10, 3, float("inf"), device="cpu")
     assert len(expected) == len(CASES["isolated"])
     np.testing.assert_array_equal(got, expected)
+
+
+############################# SLABS #########################
+
+
+def budget_for(shape, planes):
+    """Slot budget with room for slabs of ``planes`` planes, halo included."""
+    voxels = int(np.prod(shape))
+    return voxels + scheduling.SLAB * (voxels // max(shape)) * planes
+
+
+def long_masks():
+    """Masks with a long axis, so that small slabs cut through what is in them."""
+    rng = np.random.default_rng(3)
+    shape = (18, 150, 22)
+    z, y, x = np.indices(shape)
+    tube = (z - 9 - 3 * np.sin(y / 9)) ** 2 + (x - 11 - 4 * np.cos(y / 14)) ** 2 <= 16
+    crowd = [((5 + 8 * (i % 2), 30 + 3 * i, 6 + 5 * (i % 3)), 4) for i in range(30)]
+    noise = ndi.gaussian_filter(rng.normal(size=shape), 1.5)
+    return {
+        "random": noise > 0.2 * noise.std(),
+        "speckle": rng.random(shape) > 0.05,
+        "tube": tube,  # one component through every slab, touching both ends
+        "crowded": spheres(crowd, shape=shape) > 0,
+        "crowded, long axis first": spheres(crowd, shape=shape).transpose(1, 0, 2) > 0,
+        "corners": np.pad(np.zeros((14, 146, 18), bool), 2, constant_values=True),
+    }
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("filter_size", [5, 10])
+@pytest.mark.parametrize("core", [1, 7, 40])
+@pytest.mark.parametrize("name", long_masks())
+def test_slabs_do_not_change_distances_or_maxima(name, core, filter_size, device):
+    mask = torch.from_numpy(long_masks()[name]).to(device)
+    cap = int(np.ceil(np.sqrt(exact_squared_distance(mask.cpu().numpy()).max())))
+    n = max(mask.shape)
+    slabs = [(i, min(i + core, n)) for i in range(0, n, core)]
+    whole = helpers.distance_and_maxima_torch(mask, cap, filter_size, [(0, n)])
+    np.testing.assert_array_equal(whole[0], exact_squared_distance(mask.cpu().numpy()))
+    for a, b in zip(whole, helpers.distance_and_maxima_torch(mask, cap, filter_size, slabs)):
+        np.testing.assert_array_equal(a, b)
+    # one voxel less must be noticed, however the mask is cut
+    assert helpers.distance_and_maxima_torch(mask, cap - 1, filter_size, slabs) is None
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("planes", [36, 50])
+@pytest.mark.parametrize("name", long_masks())
+def test_slabbed_picks_match_cpu_route(same_picks, name, planes, device):
+    mask = binary_opening_crop(long_masks()[name])
+    counters, picks = same_picks(
+        mask.astype(np.uint8), 1, 10, 0, 5, device=device, budget=budget_for(mask.shape, planes))
+    # radius 5: cap 7 and halo 12, so 36 planes are the thinnest slab allowed
+    assert counters.pop("slabbed", 0) == 1 or "cpu_transform" in counters
+    if name != "corners":
+        assert len(picks) >= 1
+
+
+def binary_opening_crop(mask):
+    """Crop to the bounding box, the shape that the budget of a class applies to."""
+    return helpers.crop_label_mask(mask.astype(np.uint8), 1)[0]
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("planes, expected", [
+    # cap 5 is too short for radius 9. Cap 10 needs a halo of 15: 45 planes or more
+    (50, {"slabbed": 1, "cap_reached": 1, "cap_recomputed": 1}),
+    (40, {"cap_reached": 1, "cpu_transform": 1}),
+    (20, {"cpu_transform": 1}),  # too thin even for the first cap
+])
+def test_cap_reached_in_slabs(same_picks, planes, expected, device):
+    seg = spheres([((12, 12, 12), 9), ((12, 60, 12), 9), ((12, 107, 12), 9)], shape=(24, 120, 24))
+    crop = binary_opening_crop(seg)
+    counters, picks = same_picks(seg, 1, 10, 0, 3, device=device, budget=budget_for(crop.shape, planes))
+    assert counters == expected
+    assert localize.extract_coordinates(seg, 3, 10, device="cpu").shape == (3, 3)
+
+
+def test_budget_below_the_unslabbed_steps_uses_the_cpu_route(monkeypatch):
+    seg = spheres(CASES["isolated"])
+    expected = localize.extract_coordinates(seg, 3, 8, device="cpu")
+    monkeypatch.setattr(localize, "resolve_device", lambda device: "cuda")
+    counters = {}
+    picks = localize.extract_coordinates(
+        seg, 3, 8, device="cuda", counters=counters, gpu_slot=scheduling.GpuSlot(budget=2 * seg.size))
+    np.testing.assert_array_equal(picks, expected)
+    assert counters == {"budget_fallback": 1, "cpu_route": 1}
+
+
+@pytest.mark.parametrize("error, raised", [
+    (None, None),
+    (torch.cuda.OutOfMemoryError("CUDA out of memory."), None),
+    (RuntimeError("device-side assert"), "device-side assert"),
+])
+def test_slot_is_held_only_during_the_gpu_stages(monkeypatch, error, raised):
+    semaphore = threading.BoundedSemaphore(1)
+    opening, tail, seen = localize.binary_opening_torch, localize._watershed_centroids, []
+
+    def free():
+        got = semaphore.acquire(blocking=False)
+        if got:
+            semaphore.release()
+        return got
+
+    def gpu_stage(mask):
+        seen.append(("gpu", free()))
+        if error is not None:
+            raise error
+        return opening(mask)
+
+    def cpu_stage(*args):
+        seen.append(("cpu", free()))
+        return tail(*args)
+
+    monkeypatch.setattr(localize, "binary_opening_torch", gpu_stage)
+    monkeypatch.setattr(localize, "_watershed_centroids", cpu_stage)
+
+    def run():
+        return localize.extract_particle_centroids_via_watershed_gpu(
+            spheres(CASES["single"]), 1, 10, 3, 8, device="cpu", slot=scheduling.GpuSlot(semaphore))
+
+    if raised:
+        with pytest.raises(RuntimeError, match=raised):
+            run()
+    elif error is not None:
+        with pytest.warns(UserWarning, match="out of memory"):
+            assert run() is None
+    else:
+        assert len(run()) == 1
+    assert seen == [("gpu", False)] + ([("cpu", True)] if error is None else [])
+    assert free()
+
+
+############################# SCHEDULING #########################
+
+VOXELS = 184 * 630 * 630
+
+
+def test_slab_bounds():
+    shape = (10, 100, 20)
+    assert scheduling.slab_bounds(shape, 5, None) == [(0, 100)]
+    assert scheduling.slab_bounds(shape, 50, scheduling.slot_size(20000)) == [(0, 100)]
+    # 40 planes hold a core of 30
+    assert scheduling.slab_bounds(shape, 5, budget_for(shape, 40)) == [(0, 30), (30, 60), (60, 90), (90, 100)]
+    assert len(scheduling.slab_bounds(shape, 5, budget_for(shape, 15))) == 20
+    for budget in (budget_for(shape, 14), 20000, 0):
+        assert scheduling.slab_bounds(shape, 5, budget) is None
+
+
+@pytest.mark.parametrize("n_workers, capacities, expected", [
+    (3, [9], [0, 0, 0]),
+    (1, [9, 9], [0]),
+    (5, [9, 9], [0, 1, 0, 1, 0]),
+    (6, [9, 9, 9, 9], [0, 1, 2, 3, 0, 1]),
+    (8, [2, 9], [0, 1, 0, 1, 1, 1, 1, 1]),  # the first GPU is full
+    (8, [0, 3], [1, 1, 1]),
+    (4, [0, 0], []),
+])
+def test_assign_workers(n_workers, capacities, expected):
+    assert scheduling.assign_workers(n_workers, capacities) == expected
+
+
+@pytest.mark.parametrize("free_gb, n_workers, workers, whole_volume", [
+    (47, 8, [8], True),
+    (47, 32, [32], True),
+    (8, 4, [4], True),
+    (4, 2, [2], True),
+    (3, 2, [2], False),       # fits, but only in slabs
+    (4, 16, [4], False),      # cannot host 16 workers
+    (1, 8, [0], False),
+])
+def test_plan_one_gpu(free_gb, n_workers, workers, whole_volume):
+    free = int(free_gb * scheduling.GB)
+    plans, assigned = scheduling.plan_gpus(n_workers, {"cuda:0": free}, VOXELS, VOXELS)
+    plan = plans[0]
+    assert [plan.workers] == workers and len(assigned) == plan.workers
+    assert 1 <= plan.slots <= scheduling.MAX_SLOTS
+    if plan.workers:
+        assert plan.slots <= plan.workers
+        assert (plan.budget >= scheduling.slot_size(VOXELS)) == whole_volume
+        assert plan.budget >= scheduling.MIN_SLOT * scheduling.slot_size(VOXELS) - 1
+        assert plan.slots * plan.budget + plan.workers * (scheduling.CONTEXT + VOXELS) <= free
+
+
+def test_plan_several_gpus():
+    gb = scheduling.GB
+    plans, assigned = scheduling.plan_gpus(
+        10, {"cuda:0": 47 * gb, "cuda:1": gb // 2, "cuda:2": 47 * gb}, VOXELS, VOXELS)
+    assert [p.workers for p in plans] == [5, 0, 5] and assigned == [0, 2] * 5
+    assert plans[0]._replace(device="") == plans[2]._replace(device="")
+
+
+############################# SLURM #########################
+
+
+@pytest.mark.parametrize("cap", [127, 128])
+def test_squared_distance_matches_scipy_for_both_integer_widths(cap):
+    """The search uses int16 up to cap 127 and int32 above; both must be exact within the cap."""
+    mask = np.zeros((6, 40, 300), dtype=bool)
+    mask[1:5, 4:36, 5:295] = True  # thick slab: distances up to 2 voxels, far below the cap
+    mask[2, 20, 150] = False
+    d2, reached = helpers.squared_distance_torch(torch.from_numpy(mask), cap)
+    assert not reached
+    expected = np.rint(ndi.distance_transform_edt(mask) ** 2)
+    np.testing.assert_array_equal(d2.numpy(), expected)
+
+    # a blob wider than the cap along every axis is reported as beyond it
+    wide = torch.ones((2 * cap + 3,) * 2 + (3,), dtype=torch.bool)
+    wide[0, 0, 0] = False
+    assert helpers.squared_distance_torch(wide, cap)[1]
+
+
+def test_replacement_worker_takes_the_place_of_the_dead_one():
+    """A worker started after another died must inherit its place, and so its GPU."""
+    import os
+    import subprocess
+    import sys
+    from octopi.workflows import _claim_worker_place
+
+    pids = [0, 0, 0]
+    assert _claim_worker_place(pids) == 0 and pids[0] == os.getpid()
+    dead = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead.wait()
+    pids[:] = [os.getpid(), dead.pid, os.getppid()]  # only the middle process is gone
+    assert _claim_worker_place(pids) == 1 and pids[1] == os.getpid()
+
+
+def test_planning_uses_the_largest_readable_segmentation(tmp_path):
+    """Planning must size for the largest volume and skip runs whose segmentation cannot be read."""
+    import copick
+    from octopi.workflows import _segmentation_size
+
+    root = copick.from_string(json.dumps({
+        "config_type": "filesystem", "name": "test", "description": "", "version": "1.0.0",
+        "pickable_objects": [{"name": "ball", "is_particle": True, "label": 1, "radius": 60}],
+        "overlay_root": f"local://{tmp_path}/overlay", "overlay_fs_args": {"auto_mkdir": True},
+    }))
+    info = ("predict", "octopi", "1")
+    for name, shape in (("small", (4, 6, 8)), ("large", (8, 10, 12)), ("broken", (4, 4, 4))):
+        root.new_run(name).new_segmentation(
+            voxel_size=10.0, name=info[0], user_id=info[1], session_id=info[2], is_multilabel=True,
+        ).from_numpy(np.zeros(shape, dtype=np.uint8))
+    broken = root.get_run("broken").get_segmentations(name=info[0])[0]
+    import shutil
+    shutil.rmtree(str(tmp_path / "overlay" / broken.path.split("overlay/")[-1] / "0"))
+
+    runs = ["small", "broken", "missing", "large"]
+    assert _segmentation_size(root, runs, info, 10.0) == (960, 960)
+    assert _segmentation_size(root, ["broken", "missing"], info, 10.0) is None

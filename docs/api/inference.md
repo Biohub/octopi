@@ -155,7 +155,7 @@ The algorithm automatically applies size filtering based on object radii defined
 
 === "Full CoPick Dataset"
 
-    Localize all runs in a CoPick project in parallel across CPU cores.
+    Localize all runs in a CoPick project in parallel across CPU cores, which share the visible GPUs.
 
     ```python
     from octopi.workflows import localize
@@ -191,7 +191,7 @@ The algorithm automatically applies size filtering based on object radii defined
     - `run_ids` (list): Specific run IDs to process (default: None — all runs)
     - `pick_objects` (list): Specific object names to localize (default: None — all objects)
     - `seg_label` (int): Segmentation label to extract for all objects (default: None — labels from the config)
-    - `device` (str): `'auto'` (GPU if available), `'cpu'`, `'cuda'` or `'cuda:N'`; the picks are the same on every device (default: `'auto'`)
+    - `device` (str): `'auto'` (all visible GPUs if any, else CPU), `'cpu'`, `'cuda'` (the first GPU) or `'cuda:N'`; the picks are the same on every device (default: `'auto'`)
 
     !!! tip "CoPick-free usage"
         Use `extract_coordinates(seg, min_radius, max_radius, label, method, filter_size)` from `octopi.extract.localize` to localize a single segmentation array directly — returns an `np.ndarray` of shape `(N, 3)` in voxel coordinates `[Z, Y, X]`. See the **Single Tomogram** tab above.

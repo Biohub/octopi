@@ -36,7 +36,7 @@ Octopi inference follows a systematic two-step approach:
 
     !!! info "Localization (`octopi localize`)"
         - Uses **CPU-based parallelism**: multiple tomograms are localized concurrently across available CPU cores
-        - No GPU is required. If one is available, the `watershed` method uses it automatically and all CPU workers share it
+        - No GPU is required. If one is available, the `watershed` method uses every visible GPU automatically, and the CPU workers share them
         - The picks are the same with and without a GPU
 
     On shared HPC systems, the degree of parallelism is determined by the number of GPUs (for segmentation) or CPU cores (for localization) allocated to the job.
@@ -212,12 +212,36 @@ The localization algorithm uses **particle size information** from your copick c
 With the `watershed` method, `octopi localize` runs the binary opening, distance transform and peak filter on a GPU when one is available, and the watershed itself on the CPU. No flag is needed, and the coordinates are identical to a CPU-only run.
 
 - The device is detected automatically: a GPU is used if there is one, the CPU otherwise. To keep a run on the CPU of a GPU machine, hide the GPU with `CUDA_VISIBLE_DEVICES="" octopi localize ...`.
-- All `--n-procs` workers share one GPU. The watershed still runs on the CPU, so throughput grows with the number of CPU workers: allocate several CPU cores alongside the GPU.
-- Each worker keeps a few GB of GPU memory. If a step runs out of GPU memory it falls back to the CPU for that step and prints a warning; lower `--n-procs` on small GPUs.
-- The device and the route used for each object are recorded in the `localize-<user>_<session>.yaml` log.
+- With several GPUs, the `--n-procs` workers are spread evenly over all of them. `CUDA_VISIBLE_DEVICES=0,1` restricts a run to the listed GPUs.
+- `--n-procs` is the number of CPU workers, with or without a GPU. The watershed still runs on the CPU, so allocate one CPU core per worker alongside the GPUs. A GPU keeps up with about 16 workers; to go faster than that, add GPUs together with workers.
+- The workers take turns on a GPU, so its memory use does not depend on how many of them are computing. Each one only keeps its CUDA context and its label volume there (together 0.4 to 0.7 GB for 73 million voxels). If the free memory cannot host all of them, fewer workers are started and a message says so.
+- A volume that needs more memory than is free is processed in overlapping slabs, with the same result. A step that still does not fit, or runs out of memory because another program took it, falls back to the CPU.
+- The GPUs, the workers on each, and the number of slabbed steps and CPU fallbacks are recorded under `execution` in the `localize-<user>_<session>.yaml` log.
 - The `com` method always runs on the CPU.
 
-On 20 tomograms of 184 x 630 x 630 voxels with six particle classes, eight workers sharing one RTX A6000 took 44 s, against 169 s on the CPU cores of the same node.
+Time for 121 tomograms of 184 x 630 x 630 voxels with six particle classes:
+
+| GPUs | `--n-procs` | Time |
+|---|---|---|
+| none | 8 | 654 s |
+| 1 L40S | 8 | 109 s |
+| 1 L40S | 16 | 86 s |
+| 2 L40S | 16 | 70 s |
+
+**Large datasets.** One GPU is enough for tens of tomograms. For hundreds or more, request several GPUs and about 16 CPU cores per GPU, and set `--n-procs` to the number of cores: the workers are spread over all GPUs of the job. On a SLURM cluster, submit `octopi localize` in a batch script, or run it in an interactive GPU session:
+
+```bash
+#!/bin/bash
+#SBATCH --partition=gpu
+#SBATCH --gpus=2
+#SBATCH --cpus-per-task=32
+#SBATCH --mem=64G
+#SBATCH --time=1:00:00
+
+octopi localize \
+    --config config.json --seg-uri predict:unet/1 \
+    --pick-user-id octopi --pick-session-id 1 --n-procs 32
+```
 
 ??? info "`octopi localize -h`"
 
@@ -239,7 +263,7 @@ On 20 tomograms of 184 x 630 x 630 voxels with six particle classes, eight worke
         | `--radius-max-scale` | Maximum particle radius scale factor. | `1.0` | Relative to config radius |
         | `--filter-size` | Filter size for peak detection (watershed). | `10` | Ignored for `com` |
         | `--pick-objects` | Specific objects to localize. | All objects | Example: `ribosome,apoferritin` |
-        | `--n-procs` | Number of CPU processes for parallelization. | `8` | Defaults to min(cores, runs) |
+        | `--n-procs` | Number of CPU processes for parallelization. | `8` | Shared between the visible GPUs, if any |
 
     === "Output"
 
