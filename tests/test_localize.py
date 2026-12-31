@@ -378,3 +378,12 @@ def test_localize_command(tmp_path, device):
     assert log["parameters"]["device"] == device
     route = "cpu_route" if device == "cpu" else "gpu_route"
     assert log["execution"] == {"device": device, "objects": {"ball": {route: 1}}}
+
+
+def test_gpu_route_accepts_unlimited_max_radius():
+    """max_radius=inf (no upper size bound) must not break the search cap."""
+    seg = spheres(CASES["isolated"])
+    expected = localize.extract_particle_centroids_via_watershed(seg, 1, 10, 3, float("inf"))
+    got = localize.extract_particle_centroids_via_watershed_gpu(seg, 1, 10, 3, float("inf"), device="cpu")
+    assert len(expected) == len(CASES["isolated"])
+    np.testing.assert_array_equal(got, expected)

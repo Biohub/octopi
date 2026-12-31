@@ -203,7 +203,7 @@ def adaptive_squared_distance_torch(mask, max_radius: float, counters: Optional[
     Exact squared distances, doubling the search cap while it is too short (up to 4x the
     first cap of ``ceil(max_radius) + 2``). Returns None if the last cap is still too short.
     """
-    cap = min(int(np.ceil(max_radius)) + 2, MAX_CAP)
+    cap = int(min(np.ceil(max_radius) + 2, MAX_CAP))  # max_radius may be inf (no upper size bound)
     limit = min(4 * cap, MAX_CAP)
     d2, reached = squared_distance_torch(mask, cap)
     if reached:

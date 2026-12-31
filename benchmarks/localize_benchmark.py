@@ -73,13 +73,20 @@ def _work(run_id):
     gpu_args = {}
     if 'device' in known:
         from octopi.extract.helpers import resolve_device, upload_segmentation
-        gpu_args['device'] = resolve_device(opts['device'])
-        if gpu_args['device'] != 'cpu':  # one upload per run, as in process_localization
+        from octopi.extract.helpers import is_out_of_memory
+        # as in process_localization: only the watershed method uses the GPU, the volume is
+        # uploaded once per run, and if it does not fit every class falls back by itself
+        gpu_args['device'] = resolve_device(opts['device']) if opts['method'] == 'watershed' else 'cpu'
+        if gpu_args['device'] != 'cpu':
             import torch
             torch.cuda.reset_peak_memory_stats(gpu_args['device'])
             t = time.perf_counter()
-            gpu_args['seg_gpu'] = upload_segmentation(seg, gpu_args['device'])
-            torch.cuda.synchronize(gpu_args['device'])
+            try:
+                gpu_args['seg_gpu'] = upload_segmentation(seg, gpu_args['device'])
+                torch.cuda.synchronize(gpu_args['device'])
+            except RuntimeError as e:
+                if not is_out_of_memory(e):
+                    raise
             rec['upload_s'] = time.perf_counter() - t
             extract_s += rec['upload_s']
     for name, label, radius in _CTX['objects']:
@@ -108,7 +115,7 @@ def _work(run_id):
     usage = resource.getrusage(resource.RUSAGE_SELF)
     rec.update(extract_s=extract_s, write_s=write_s, end=time.time(), pid=os.getpid(),
                cpu_s=usage.ru_utime + usage.ru_stime, peak_rss_gb=usage.ru_maxrss / 1024 ** 2)
-    if 'seg_gpu' in gpu_args:
+    if gpu_args.get('device', 'cpu') != 'cpu':
         rec['peak_cuda_gb'] = torch.cuda.max_memory_allocated(gpu_args['device']) / 1024 ** 3
         rec['peak_cuda_reserved_gb'] = torch.cuda.max_memory_reserved(gpu_args['device']) / 1024 ** 3
     return rec
