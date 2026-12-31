@@ -209,9 +209,9 @@ octopi localize -c config.json --seg-uri predict:octopi/1 \
 `--method` is `watershed` (default) or `com`. Set `--voxel-size` to match the segmentation (default 10).
 
 The watershed method runs its heavy steps on a GPU when one is available and on CPU otherwise. The
-picks are identical on both, so no flag is needed. `--device cpu` (or `cuda`, `cuda:N`) forces one;
-asking for `cuda` without a GPU is an error. All `--n-procs` workers share one GPU, and a step that
-runs out of GPU memory falls back to CPU by itself. `com` always runs on CPU.
+picks are identical on both, and the device is detected: there is no flag for it. All `--n-procs`
+workers share one GPU, and a step that runs out of GPU memory falls back to CPU by itself. `com`
+always runs on CPU.
 
 ### 5. evaluate (fast, you may run it)
 ```bash

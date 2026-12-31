@@ -341,8 +341,11 @@ def test_resolve_device(monkeypatch):
 
 
 @pytest.mark.parametrize("device", DEVICES)
-def test_localize_command(tmp_path, device):
+def test_localize_command(tmp_path, device, monkeypatch):
     """`octopi localize` through its spawned pool, after CUDA was initialised in this process."""
+    import octopi.workflows
+    # the command has no device flag; pin what its automatic detection resolves to
+    monkeypatch.setattr(octopi.workflows, "resolve_device", lambda _: device)
     import copick
     import yaml
     from click.testing import CliRunner
@@ -365,7 +368,7 @@ def test_localize_command(tmp_path, device):
     ).from_numpy(seg)
 
     result = CliRunner().invoke(cli, [
-        "--config", str(config), "--label", "1", "--n-procs", "1", "--device", device],
+        "--config", str(config), "--label", "1", "--n-procs", "1"],
         catch_exceptions=False)
     assert result.exit_code == 0
 
@@ -375,7 +378,6 @@ def test_localize_command(tmp_path, device):
     np.testing.assert_array_equal(picks, expected)
 
     log = yaml.safe_load((tmp_path / "overlay/logs/localize-octopi_1.yaml").read_text())
-    assert log["parameters"]["device"] == device
     route = "cpu_route" if device == "cpu" else "gpu_route"
     assert log["execution"] == {"device": device, "objects": {"ball": {route: 1}}}
 

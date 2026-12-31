@@ -16,7 +16,6 @@ def pick_particles(
     runIDs: List[str],
     n_procs: int,
     seg_label: Optional[int] = None,
-    device: str = 'auto',
     ):
     from octopi.workflows import localize
 
@@ -24,7 +23,7 @@ def pick_particles(
     return localize(
         copick_config_path, voxel_size, seg_info, pick_user_id, pick_session_id, n_procs,
         method, filter_size, radius_min_scale, radius_max_scale,
-        run_ids = runIDs, pick_objects = pick_objects, seg_label = seg_label, device = device
+        run_ids = runIDs, pick_objects = pick_objects, seg_label = seg_label
     )
 
 
@@ -37,7 +36,6 @@ def save_parameters(seg_info: Tuple[str, str, str],
                     radius_min_scale: float,
                     radius_max_scale: float,
                     filter_size: float,
-                    device: str,
                     output_path: str):
 
     import octopi.utils.io as io
@@ -61,7 +59,6 @@ def save_parameters(seg_info: Tuple[str, str, str],
             "radius_min_scale": radius_min_scale,
             "radius_max_scale": radius_max_scale,
             "filter_size": filter_size,
-            "device": device,
         }
     }
 
@@ -83,8 +80,6 @@ def save_parameters(seg_info: Tuple[str, str, str],
 # Localize Arguments
 @click.option('-np', '--n-procs', type=int, default=8,
               help="Number of CPU processes to parallelize runs across. Defaults to the max number of cores available or available runs")
-@click.option('--device', type=str, default='auto',
-              help="Device for the watershed method: 'auto' (GPU if available), 'cpu', 'cuda' or 'cuda:N'. The picks are the same on every device")
 @click.option('-obj', '--pick-objects', type=str, default=None,
               callback=lambda ctx, param, value: parsers.parse_list(value) if value else None,
               help="Specific Objects to Find Picks for")
@@ -112,7 +107,7 @@ def save_parameters(seg_info: Tuple[str, str, str],
               help="Path to the CoPick configuration file")
 def cli(config, method, seg_uri, voxel_size, runids,
         radius_min_scale, radius_max_scale, filter_size, seg_label, pick_objects, n_procs,
-        pick_session_id, pick_user_id, device):
+        pick_session_id, pick_user_id):
     """
     Convert Segmentation Masks to 3D Particle Coordinates.
 
@@ -129,12 +124,12 @@ def cli(config, method, seg_uri, voxel_size, runids,
     print('\n🚀 Localizing Segmentation Masks into 3D Coordinates...\n')
     run_localize(config, method, seg_uri, voxel_size, runids,
         radius_min_scale, radius_max_scale, filter_size, pick_objects, n_procs,
-        pick_session_id, pick_user_id, seg_label, device)
+        pick_session_id, pick_user_id, seg_label)
 
 
 def run_localize(config, method, seg_info, voxel_size, runids,
         radius_min_scale, radius_max_scale, filter_size, pick_objects, n_procs,
-        pick_session_id, pick_user_id, seg_label: Optional[int] = None, device: str = 'auto'):
+        pick_session_id, pick_user_id, seg_label: Optional[int] = None):
     """
     Run the localize command.
     """
@@ -158,7 +153,6 @@ def run_localize(config, method, seg_info, voxel_size, runids,
         radius_min_scale=radius_min_scale,
         radius_max_scale=radius_max_scale,
         filter_size=filter_size,
-        device=device,
         output_path=output_path
     )
 
@@ -177,7 +171,6 @@ def run_localize(config, method, seg_info, voxel_size, runids,
         pick_objects=pick_objects,
         n_procs=n_procs,
         seg_label=seg_label,
-        device=device,
     )
     io.save_parameters_yaml(params, output_path)
 

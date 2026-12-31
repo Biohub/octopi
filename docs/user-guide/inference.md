@@ -211,7 +211,7 @@ The localization algorithm uses **particle size information** from your copick c
 
 With the `watershed` method, `octopi localize` runs the binary opening, distance transform and peak filter on a GPU when one is available, and the watershed itself on the CPU. No flag is needed, and the coordinates are identical to a CPU-only run.
 
-- `--device auto` (default) uses a GPU if there is one and the CPU otherwise. `--device cpu` forces the CPU; `--device cuda` or `--device cuda:1` selects a GPU and fails if it is not available.
+- The device is detected automatically: a GPU is used if there is one, the CPU otherwise. To keep a run on the CPU of a GPU machine, hide the GPU with `CUDA_VISIBLE_DEVICES="" octopi localize ...`.
 - All `--n-procs` workers share one GPU. The watershed still runs on the CPU, so throughput grows with the number of CPU workers: allocate several CPU cores alongside the GPU.
 - Each worker keeps a few GB of GPU memory. If a step runs out of GPU memory it falls back to the CPU for that step and prints a warning; lower `--n-procs` on small GPUs.
 - The device and the route used for each object are recorded in the `localize-<user>_<session>.yaml` log.
@@ -238,7 +238,6 @@ On 20 tomograms of 184 x 630 x 630 voxels with six particle classes, eight worke
         | `--radius-min-scale` | Minimum particle radius scale factor. | `0.5` | Relative to config radius |
         | `--radius-max-scale` | Maximum particle radius scale factor. | `1.0` | Relative to config radius |
         | `--filter-size` | Filter size for peak detection (watershed). | `10` | Ignored for `com` |
-        | `--device` | Device for the watershed method: `auto`, `cpu`, `cuda` or `cuda:N`. | `auto` | Same picks on every device |
         | `--pick-objects` | Specific objects to localize. | All objects | Example: `ribosome,apoferritin` |
         | `--n-procs` | Number of CPU processes for parallelization. | `8` | Defaults to min(cores, runs) |
 
