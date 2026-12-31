@@ -10,10 +10,12 @@ octopi is a deep-learning framework for automated 3D particle picking in cryo-ET
 segmentations) lives in the project pointed to by a CoPick `config.json`.
 
 This skill replaces the `octopi mcp` server. You call the `octopi` CLI yourself through the shell.
-It is installed with `octopi agents install`. If `octopi agents status` reports it as out of date
-after an octopi upgrade, suggest `octopi agents install --force`. That command also registers the
-octopi MCP server. If its tools (`run_octopi_command`, `get_command_help`) are available, they do
-the same thing as running `octopi` in the shell. Use either one, and don't run the same step twice.
+It is installed either as the `octopi` plugin (from the `Biohub/octopi` plugin marketplace, updated
+through the agent's plugin manager) or with `octopi agents install`. For the latter, if
+`octopi agents status` reports it as out of date after an octopi upgrade, suggest
+`octopi agents install --force`. Both routes also register the octopi MCP server. If its tools
+(`run_octopi_command`, `get_command_help`) are available, they do the same thing as running `octopi`
+in the shell. Use either one, and don't run the same step twice.
 
 ## Before you start
 

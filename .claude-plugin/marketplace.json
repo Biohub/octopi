@@ -1,0 +1,18 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "octopi",
+  "description": "Agent skills for octopi, 3D particle picking in cryo-electron tomography",
+  "owner": {
+    "name": "Biohub",
+    "url": "https://github.com/Biohub"
+  },
+  "plugins": [
+    {
+      "name": "octopi",
+      "description": "Build, explain, and run octopi commands for 3D particle picking in cryo-ET on CoPick projects.",
+      "source": "./.agents/plugins/octopi",
+      "category": "productivity",
+      "homepage": "https://biohub.github.io/octopi/"
+    }
+  ]
+}

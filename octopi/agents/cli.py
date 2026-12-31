@@ -1,7 +1,8 @@
 """`octopi agents`: install the octopi skill and MCP server for AI coding agents in one step.
 
 What gets installed:
-  * Skill (agentskills.io format) -> .claude/skills/octopi (Claude Code) and/or
+  * Skill (agentskills.io format; the source lives in .agents/plugins/octopi, which is also
+    what the plugin marketplaces serve) -> .claude/skills/octopi (Claude Code) and/or
     .agents/skills/octopi (Codex and other Agent Skills clients)
   * MCP server -> Claude Code (~/.claude.json or ./.mcp.json), Codex (`codex mcp add`, user-level),
     and optionally Claude Desktop
