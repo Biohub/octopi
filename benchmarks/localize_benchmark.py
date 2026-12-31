@@ -23,7 +23,7 @@ _CTX = {}
 
 def read_runs(value):
     text = open(value).read() if os.path.exists(value) else value
-    return [r for r in text.replace('\n', ',').split(',') if r.strip()]
+    return [r.strip() for r in text.replace('\n', ',').split(',') if r.strip()]
 
 
 def _plain(args):
@@ -54,6 +54,9 @@ def _work(run_id):
     voxel = opts['voxel_size']
     rec = {'run': run_id, 'start': time.time(), 'stages': {}, 'picks': {}}
     run = _CTX['root'].get_run(run_id)
+    if run is None:
+        rec['error'] = 'run not found'
+        return rec
 
     t = time.perf_counter()
     seg = readers.segmentation(run, voxel, seg_info[0], user_id=seg_info[1],
@@ -71,18 +74,19 @@ def _work(run_id):
             seg, radius * opts['radius_min_scale'] / voxel, radius * opts['radius_max_scale'] / voxel,
             label, opts['method'], opts['filter_size'], **({'timings': rec['stages']} if has_hook else {}))
         extract_s += time.perf_counter() - t
-        rec['picks'][name] = int(len(points)) if points.size > 2 else 0
+        # same threshold and output convention as process_localization, except that an
+        # empty result is written too, so a reused session never keeps stale picks
+        points = points.reshape(-1, 3) if points.size > 2 else np.empty((0, 3))
+        rec['picks'][name] = len(points)
 
-        # same output convention as octopi.extract.localize.process_localization
         t = time.perf_counter()
-        if points.size > 2:
-            points = points[:, [2, 1, 0]] * voxel
-            orientations = np.zeros([points.shape[0], 4, 4])
-            orientations[:, :3, :3] = np.identity(3)
-            orientations[:, 3, 3] = 1
-            picks = run.new_picks(object_name=name, session_id=opts['pick_session_id'],
-                                  user_id=opts['pick_user_id'], exist_ok=True)
-            picks.from_numpy(points, orientations)
+        points = points[:, [2, 1, 0]] * voxel
+        orientations = np.zeros([len(points), 4, 4])
+        orientations[:, :3, :3] = np.identity(3)
+        orientations[:, 3, 3] = 1
+        picks = run.new_picks(object_name=name, session_id=opts['pick_session_id'],
+                              user_id=opts['pick_user_id'], exist_ok=True)
+        picks.from_numpy(points, orientations)
         write_s += time.perf_counter() - t
 
     usage = resource.getrusage(resource.RUSAGE_SELF)
@@ -121,6 +125,14 @@ def run(args):
     t1 = time.time()
 
     ok = [r for r in records if 'error' not in r]
+    if not ok:
+        failed = {r['run']: r['error'] for r in records}
+        print(f'No run was localized. Failed runs: {failed}')
+        if args.out:
+            with open(args.out, 'w') as f:
+                json.dump({'args': _plain(args), 'summary': {'n_runs': 0, 'n_failed': len(records)},
+                           'runs': records}, f, indent=2)
+        raise SystemExit(1)
     by_pid = {}
     for r in ok:  # rusage is cumulative per worker: keep each worker's last record
         if r['pid'] not in by_pid or r['end'] > by_pid[r['pid']]['end']:
@@ -140,7 +152,8 @@ def run(args):
         'extract_s_per_run': sum(r['extract_s'] for r in ok) / len(ok),
         'write_s_per_run': sum(r['write_s'] for r in ok) / len(ok),
         'stage_s_per_class': {k: v / n_class_calls for k, v in stages.items()},
-        'cpu_utilisation': sum(r['cpu_s'] for r in by_pid.values()) / (busy * args.workers),
+        # worker CPU time includes startup, so divide by the wall time that includes it too
+        'cpu_utilisation': sum(r['cpu_s'] for r in by_pid.values()) / ((t1 - t0) * args.workers),
         'peak_rss_gb_max_worker': max(r['peak_rss_gb'] for r in by_pid.values()),
         'peak_rss_gb_sum_workers': sum(r['peak_rss_gb'] for r in by_pid.values()),
         'picks': {o[0]: sum(r['picks'][o[0]] for r in ok) for o in objects},
@@ -184,13 +197,24 @@ def parity(args):
     root_b = args.root_b or root_a
     a_id, b_id = split_uri(args.a), split_uri(args.b)
     max_dist = args.max_dist_voxels * args.voxel_size
+    run_ids = read_runs(args.runs)
+
+    # a missing pick file means "no picks" only if the run and the session really exist
+    for root, (user, session) in ((root_a, a_id), (root_b, b_id)):
+        run_dirs = [os.path.join(root, 'ExperimentRuns', r) for r in run_ids]
+        missing = [d for d in run_dirs if not os.path.isdir(d)]
+        if not run_ids or missing:
+            raise SystemExit(f'{len(missing)} of {len(run_ids)} runs not found under {root}: {missing[:3]}')
+        if not any(f.startswith(f'{user}_{session}_') for d in run_dirs
+                   if os.path.isdir(os.path.join(d, 'Picks')) for f in os.listdir(os.path.join(d, 'Picks'))):
+            raise SystemExit(f'no picks for {user}/{session} under {root}')
 
     rows, failed = [], False
     print(f"{'class':22s} {'n_a':>6s} {'n_b':>6s} {'match':>6s} {'exact':>6s} {'F1':>7s} {'med_vox':>8s} {'p99_vox':>8s}")
     for name in names:
         n_a = n_b = 0
         dists = []
-        for run_id in read_runs(args.runs):
+        for run_id in run_ids:
             a, b = _load(root_a, run_id, *a_id, name), _load(root_b, run_id, *b_id, name)
             n_a, n_b = n_a + len(a), n_b + len(b)
             dists.extend(match_one_to_one(a, b, max_dist) / args.voxel_size)
