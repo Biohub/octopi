@@ -303,7 +303,7 @@ def inference_autocast(device: torch.device):
     the float32 originals, and these networks' normalized activations are far from fp16's range
     limits.
     """
-    from octopi.pytorch.train_helper import auto_amp
+    from octopi.engine.train_helper import auto_amp
 
     enabled, _, _ = auto_amp(device)
     if not enabled:

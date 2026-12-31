@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import torch, mlflow, optuna, os, time, pprint, submitit
-import octopi.pytorch.search_helper as helper
+import octopi.engine.search_helper as helper
 import torch.multiprocessing as mp
 from octopi.datasets import config
 from octopi.utils import io
@@ -86,7 +86,7 @@ class ExploreSubmitter:
                         networked filesystems like Lustre.
         """
         if self.db_backend == "postgres":
-            from octopi.pytorch.pg_server import PostgresServer
+            from octopi.engine.pg_server import PostgresServer
             self._pg_server = PostgresServer(
                 data_dir=os.path.join(output, "pgdata"),
                 dbname=self.pg_dbname,

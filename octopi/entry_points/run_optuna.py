@@ -73,7 +73,7 @@ def run_model_explore(config, tomo_uris, target_info, study_name,
     """
     Run the model exploration (local GPUs or SLURM via submitit).
     """
-    from octopi.pytorch.submit_search import SubmititExplorer, ExploreSubmitter
+    from octopi.engine.submit_search import SubmititExplorer, ExploreSubmitter
     import os
 
     # Parse the CoPick configuration paths

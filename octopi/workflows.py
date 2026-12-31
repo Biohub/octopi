@@ -3,8 +3,8 @@ import octopi.processing.evaluate as octopi_evaluate
 from monai.metrics import ConfusionMatrixMetric
 from octopi.models import common as builder
 from octopi.models.common import wrap_loss_for_ds
-from octopi.pytorch import inference
-from octopi.pytorch import trainer
+from octopi.engine import inference
+from octopi.engine import trainer
 from octopi.utils import io, parsers
 import multiprocess as mp
 from pprint import pprint

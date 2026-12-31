@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from sqlalchemy.exc import OperationalError as SA_OperationalError
 import os, time, traceback, sqlite3, random, subprocess
-from octopi.pytorch.search import ModelExplorer
+from octopi.engine.search import ModelExplorer
 import signal, threading, warnings, time
 import torch, mlflow, optuna, logging
 from sqlite3 import OperationalError
@@ -147,7 +147,7 @@ def make_storage(storage_url: str):
     # Engine kwargs are dialect-specific: SQLite's connect_args (timeout /
     # check_same_thread) are invalid for the psycopg2 driver, and vice versa.
     # For multi-worker runs across nodes, prefer Postgres (SQLite locks on
-    # networked filesystems). See octopi.pytorch.pg_server.
+    # networked filesystems). See octopi.engine.pg_server.
     if storage_url.startswith("postgresql") or storage_url.startswith("postgres"):
         engine_kwargs = {
             "pool_pre_ping": True,      # drop dead connections from the pool

@@ -17,7 +17,7 @@ import torch
 from octopi.models.EasymodeAis import EasymodeAisNet, KerasGraphNet, convert_scnm, convert_scnm_h5, myEasymodeAis, parse_keras_graph
 from octopi.models.EasymodeUNet import EASYMODE_ARCHS, EasymodeUNet, myEasymodeUNet
 from octopi.models.easymode_convert import convert_h5
-from octopi.pytorch import tiled
+from octopi.engine import tiled
 from octopi.utils import easymode_hub
 
 REGISTRY = {
@@ -425,7 +425,7 @@ def test_tiled_soup_oom_window_shrink_does_not_double_count(monkeypatch):
 
 def test_octopi_soup_accumulates_inference_tensors():
     """Averaging octopi models' logits (TTA on and off) must not update inference tensors in place."""
-    from octopi.pytorch.inference import Predictor
+    from octopi.engine.inference import Predictor
     torch.manual_seed(0)
     cfg = {"model": {"num_classes": 2, "dim_in": 8}, "labels": {"background": 0, "x": 1}}
     p = _predictor_with([cfg, cfg])
@@ -548,7 +548,7 @@ def test_label_merger_multiclass_claims():
 
 
 def _predictor_with(configs):
-    from octopi.pytorch.inference import Predictor
+    from octopi.engine.inference import Predictor
     p = Predictor.__new__(Predictor)
     p._configs = configs
     p.model_weights = [f"m{i}.pth" for i in range(len(configs))]

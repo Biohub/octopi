@@ -8,7 +8,7 @@ import torch.multiprocessing as mp
 from contextlib import nullcontext
 from dataclasses import dataclass
 from octopi.models import common
-from octopi.pytorch import tiled
+from octopi.engine import tiled
 from octopi.utils import io
 from tqdm import tqdm
 import numpy as np, time
