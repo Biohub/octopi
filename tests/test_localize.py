@@ -1,7 +1,10 @@
 """Tests for watershed localization on small synthetic label volumes."""
+import json
+
 import numpy as np
 import pytest
 import scipy.ndimage as ndi
+import torch
 from skimage.segmentation import watershed
 
 from octopi.extract import helpers, localize
@@ -130,13 +133,259 @@ def test_disconnected_spheres_within_filter_size(monkeypatch):
 def test_timings_accumulate_without_changing_picks():
     seg = spheres(CASES["isolated"])
     timings = {}
-    picks = localize.extract_coordinates(seg, 3, 8, timings=timings)
+    picks = localize.extract_coordinates(seg, 3, 8, timings=timings, device='cpu')
     assert set(timings) == STAGES
     first = dict(timings)
-    localize.extract_coordinates(seg, 3, 8, timings=timings)
+    localize.extract_coordinates(seg, 3, 8, timings=timings, device='cpu')
     assert all(timings[stage] > first[stage] for stage in STAGES)
-    np.testing.assert_array_equal(picks, localize.extract_coordinates(seg, 3, 8))
+    np.testing.assert_array_equal(picks, localize.extract_coordinates(seg, 3, 8, device='cpu'))
 
 
 def test_remove_repeated_picks_still_importable_from_localize():
     assert localize.remove_repeated_picks is helpers.remove_repeated_picks
+
+
+############################# GPU ROUTE #########################
+# The torch code runs on CPU tensors here, so these tests need no GPU.
+
+needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+DEVICES = ["cpu", pytest.param("cuda", marks=needs_cuda)]
+
+
+def random_masks():
+    """Irregular masks, all of which touch every face of the array."""
+    rng = np.random.default_rng(1)
+    noise = ndi.gaussian_filter(rng.normal(size=(23, 34, 41)), 1.5)
+    masks = {
+        "blobs": noise > 0,
+        "dense": noise > -noise.std(),
+        "speckle": rng.random((17, 20, 23)) > 0.2,
+        "thin": rng.random((2, 30, 1)) > 0.1,
+        "full": np.ones((15, 16, 17), dtype=bool),
+    }
+    for mask in masks.values():
+        for axis in range(3):
+            assert mask.take(0, axis).any() and mask.take(-1, axis).any()
+    return masks
+
+
+def exact_squared_distance(mask):
+    return np.rint(ndi.distance_transform_edt(mask) ** 2).astype(np.int64)
+
+
+@pytest.fixture
+def same_picks(monkeypatch):
+    """Check that both routes hand the watershed identical inputs and return identical picks."""
+    tail = localize._watershed_centroids
+
+    def check(seg, *args, device="cpu"):
+        inputs = []
+
+        def spy(dist, opened, local_max, offset, *rest):
+            inputs.append((dist.copy(), opened.copy(), local_max.copy(), np.array(offset)))
+            return tail(dist, opened, local_max, offset, *rest)
+
+        monkeypatch.setattr(localize, "_watershed_centroids", spy)
+        counters = {}
+        expected = localize.extract_particle_centroids_via_watershed(seg, *args)
+        got = localize.extract_particle_centroids_via_watershed_gpu(
+            seg, *args, device=device, counters=counters)
+        assert got == expected  # exact, no tolerance
+        assert len(inputs) in (0, 2)
+        for a, b in zip(*inputs) if inputs else ():
+            assert a.dtype == b.dtype
+            np.testing.assert_array_equal(a, b)
+        return counters, got
+
+    return check
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("name", random_masks())
+def test_torch_opening_matches_scipy(name, device):
+    mask = random_masks()[name]
+    expected = ndi.binary_opening(mask, structure=ndi.generate_binary_structure(3, 1))
+    got = helpers.binary_opening_torch(torch.from_numpy(mask).to(device)).cpu().numpy()
+    np.testing.assert_array_equal(got, expected)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("size", [1, 2, 5, 10, 11, 24])  # 24 exceeds some of the arrays
+@pytest.mark.parametrize("name", random_masks())
+def test_torch_maximum_filter_matches_scipy(name, size, device):
+    mask = random_masks()[name]
+    values = np.random.default_rng(2).integers(0, 50, mask.shape).astype(np.float32) * mask
+    got = helpers.maximum_filter_torch(torch.from_numpy(values).to(device), size).cpu().numpy()
+    np.testing.assert_array_equal(got, ndi.maximum_filter(values, size=size))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("cap", [1, 2, 3, 6, 40])
+@pytest.mark.parametrize("name", [name for name in random_masks() if name != "full"])
+def test_torch_squared_distance_is_exact_up_to_cap(name, cap, device):
+    mask = random_masks()[name]
+    expected = exact_squared_distance(mask)
+    d2, reached = helpers.squared_distance_torch(torch.from_numpy(mask).to(device), cap)
+    d2 = d2.cpu().numpy()
+    exact = d2 <= cap ** 2
+    np.testing.assert_array_equal(d2[exact], expected[exact])
+    np.testing.assert_array_equal(exact, expected <= cap ** 2)  # nothing beyond the cap is missed
+    assert reached == (expected.max() > cap ** 2)
+
+
+def test_mask_without_background_reaches_the_cap():
+    mask = torch.ones((9, 9, 9), dtype=torch.bool)  # outside the array is not background
+    assert helpers.squared_distance_torch(mask, 20)[1]
+
+
+def test_host_square_root_is_bit_identical_to_scipy():
+    # A 1D ramp realises every perfect square; the random mask covers sums of squares
+    for mask in (random_masks()["dense"], np.arange(256).reshape(1, 1, -1) > 0):
+        d2 = exact_squared_distance(mask).astype(np.uint16)
+        dist = np.empty(d2.shape, dtype=np.float32)
+        np.sqrt(d2, out=dist, dtype=np.float64, casting="same_kind")
+        expected = ndi.distance_transform_edt(mask).astype(np.float32)
+        np.testing.assert_array_equal(dist.view(np.uint32), expected.view(np.uint32))
+        np.testing.assert_array_equal(dist, np.sqrt(d2.astype(np.float64)).astype(np.float32))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("filter_size", [5, 10])
+@pytest.mark.parametrize("radii", [(1, 8), (4.5, 5.5), (20, 30)])
+@pytest.mark.parametrize("case", CASES)
+def test_gpu_route_matches_cpu_route(same_picks, case, radii, filter_size, device):
+    same_picks(spheres(CASES[case], label=2), 2, filter_size, *radii, device=device)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_gpu_route_on_disconnected_spheres_and_random_masks(same_picks, device):
+    _, picks = same_picks(spheres([((15, 20, 20), 4), ((20, 25, 26), 4)]), 1, 10, 2, 4, device=device)
+    assert len(picks) == 2
+    for mask in random_masks().values():
+        same_picks(mask.astype(np.uint8), 1, 10, 0.5, 12, device=device)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("particles, max_radius, expected", [
+    # first cap 6: too short for radius 10, one doubling is enough
+    ([((20, 28, 28), 10)], 4, {"cap_reached": 1, "cap_recomputed": 1}),
+    # caps 3, 6, 12 are all too short for radius 16
+    ([((20, 28, 28), 16)], 1, {"cap_reached": 1, "cap_recomputed": 2, "cap_cpu_transform": 1}),
+    # two merged particles, thicker together than one particle
+    ([((20, 24, 24), 9), ((20, 27, 29), 9)], 6, {"cap_reached": 1, "cap_recomputed": 1}),
+    ([((20, 24, 24), 9)], 9, {}),
+])
+def test_adaptive_cap(same_picks, particles, max_radius, expected, device):
+    seg = spheres(particles)
+    counters, _ = same_picks(seg, 1, 10, 0, max_radius, device=device)
+    assert counters == expected
+
+    # The size filter can drop these blobs, so also compare with the same caps and no size limit
+    def same_caps(mask, _, counters=None):
+        return helpers.adaptive_squared_distance_torch(mask, max_radius, counters)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(localize, "adaptive_squared_distance_torch", same_caps)
+        counters, picks = same_picks(seg, 1, 10, 0, 30, device=device)
+    assert counters == expected and len(picks) >= 1
+
+
+@pytest.mark.parametrize("error", [
+    torch.cuda.OutOfMemoryError("CUDA out of memory."), RuntimeError("CUDA error: out of memory")])
+def test_out_of_memory_falls_back_to_cpu(monkeypatch, error):
+    seg = spheres(CASES["isolated"])
+    expected = localize.extract_coordinates(seg, 3, 8, device="cpu")
+
+    def fail(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(localize, "resolve_device", lambda device: "cuda")
+    monkeypatch.setattr(localize, "binary_opening_torch", fail)
+    monkeypatch.setattr(localize, "upload_segmentation", lambda seg, device: torch.from_numpy(seg))
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
+    counters = {}
+    with pytest.warns(UserWarning, match="out of memory"):
+        picks = localize.extract_coordinates(seg, 3, 8, device="cuda", counters=counters)
+    np.testing.assert_array_equal(picks, expected)
+    assert len(picks) == 3 and counters == {"oom_fallback": 1, "cpu_route": 1}
+
+
+def test_other_gpu_errors_are_not_hidden(monkeypatch):
+    def fail(*args, **kwargs):
+        raise RuntimeError("device-side assert")
+
+    monkeypatch.setattr(localize, "resolve_device", lambda device: "cuda")
+    monkeypatch.setattr(localize, "extract_particle_centroids_via_watershed_gpu", fail)
+    with pytest.raises(RuntimeError, match="device-side assert"):
+        localize.extract_coordinates(spheres(CASES["single"]), 3, 8)
+
+
+def test_gpu_route_timings():
+    timings = {}
+    localize.extract_particle_centroids_via_watershed_gpu(
+        spheres(CASES["isolated"]), 1, 10, 3, 8, device="cpu", timings=timings)
+    assert set(timings) == STAGES | {"transfer"}
+
+
+def test_resolve_device(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert helpers.resolve_device("cpu") == helpers.resolve_device("auto") == "cpu"
+    with pytest.raises(ValueError, match="available"):
+        helpers.resolve_device("cuda")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    assert [helpers.resolve_device(d) for d in ("auto", "cuda", "cuda:1")] == ["cuda", "cuda", "cuda:1"]
+    for bad in ("cuda:2", "gpu", "cuda:x"):
+        with pytest.raises(ValueError):
+            helpers.resolve_device(bad)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_localize_command(tmp_path, device, monkeypatch):
+    """`octopi localize` through its spawned pool, after CUDA was initialised in this process."""
+    import octopi.workflows
+    # the command has no device flag; pin what its automatic detection resolves to
+    monkeypatch.setattr(octopi.workflows, "resolve_device", lambda _: device)
+    import copick
+    import yaml
+    from click.testing import CliRunner
+    from octopi.entry_points.run_localize import cli
+
+    if device == "cuda":
+        torch.zeros(1, device=device)
+        assert torch.cuda.is_initialized()
+
+    root = copick.from_string(json.dumps({
+        "config_type": "filesystem", "name": "test", "description": "", "version": "1.0.0",
+        "pickable_objects": [{"name": "ball", "is_particle": True, "label": 1, "radius": 60}],
+        "overlay_root": f"local://{tmp_path}/overlay", "overlay_fs_args": {"auto_mkdir": True},
+    }))
+    config = tmp_path / "config.json"
+    config.write_text(root.config.model_dump_json())
+    seg = spheres(CASES["isolated"])
+    root.new_run("run1").new_segmentation(
+        voxel_size=10.0, name="predict", session_id="1", user_id="octopi", is_multilabel=True,
+    ).from_numpy(seg)
+
+    result = CliRunner().invoke(cli, [
+        "--config", str(config), "--label", "1", "--n-procs", "1"],
+        catch_exceptions=False)
+    assert result.exit_code == 0
+
+    picks = copick.from_file(str(config)).get_run("run1").get_picks("ball")[0].numpy()[0]
+    expected = localize.extract_coordinates(seg, 3, 6, device="cpu")[:, ::-1] * 10
+    assert len(expected) == 3
+    np.testing.assert_array_equal(picks, expected)
+
+    log = yaml.safe_load((tmp_path / "overlay/logs/localize-octopi_1.yaml").read_text())
+    route = "cpu_route" if device == "cpu" else "gpu_route"
+    assert log["execution"] == {"device": device, "objects": {"ball": {route: 1}}}
+
+
+def test_gpu_route_accepts_unlimited_max_radius():
+    """max_radius=inf (no upper size bound) must not break the search cap."""
+    seg = spheres(CASES["isolated"])
+    expected = localize.extract_particle_centroids_via_watershed(seg, 1, 10, 3, float("inf"))
+    got = localize.extract_particle_centroids_via_watershed_gpu(seg, 1, 10, 3, float("inf"), device="cpu")
+    assert len(expected) == len(CASES["isolated"])
+    np.testing.assert_array_equal(got, expected)

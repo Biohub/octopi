@@ -33,7 +33,7 @@ in the shell. Use either one, and don't run the same step twice.
 |---|---|---|
 | `train`, `model-explore`, `segment` | GPU, hours | **Suggest only.** Give a copy-pasteable code block. Run it only if the user explicitly says "run it", "go ahead", or "execute it". "I'd like to train a model" describes what they want. It doesn't give permission to run. |
 | `download`, `import` | network or disk heavy | Suggest by default. Run if the user asks. |
-| `create-targets`, `localize`, `evaluate`, `extract seg`, `extract mb-picks` | fast, CPU | You may run directly once all required parameters are known. |
+| `create-targets`, `localize`, `evaluate`, `extract seg`, `extract mb-picks` | fast (CPU; `localize` also uses a GPU if there is one) | You may run directly once all required parameters are known. |
 
 - If the user gives every required parameter, go straight to the command. Don't ask follow-up questions.
 - After running a command, summarize the outcome (success, objects/runs processed, scores) and don't
@@ -207,6 +207,11 @@ octopi localize -c config.json --seg-uri predict:octopi/1 \
     --method watershed --pick-user-id octopi --pick-session-id 1
 ```
 `--method` is `watershed` (default) or `com`. Set `--voxel-size` to match the segmentation (default 10).
+
+The watershed method runs its heavy steps on a GPU when one is available and on CPU otherwise. The
+picks are identical on both, and the device is detected: there is no flag for it. All `--n-procs`
+workers share one GPU, and a step that runs out of GPU memory falls back to CPU by itself. `com`
+always runs on CPU.
 
 ### 5. evaluate (fast, you may run it)
 ```bash

@@ -172,7 +172,7 @@ The algorithm automatically applies size filtering based on object radii defined
     <details markdown="1">
     <summary><strong>💡 localize() reference</strong></summary>
 
-    `localize(config, voxel_size, seg_info, pick_user_id, pick_session_id, n_procs=16, method='watershed', filter_size=10, radius_min_scale=0.4, radius_max_scale=1.0, run_ids=None, pick_objects=None)`
+    `localize(config, voxel_size, seg_info, pick_user_id, pick_session_id, n_procs=16, method='watershed', filter_size=10, radius_min_scale=0.4, radius_max_scale=1.0, run_ids=None, pick_objects=None, seg_label=None, device='auto')`
 
     Extracts particle coordinates from segmentation masks using watershed or center-of-mass detection, parallelized across runs. Reads segmentations from and writes picks back to the CoPick project.
 
@@ -190,6 +190,8 @@ The algorithm automatically applies size filtering based on object radii defined
     - `radius_max_scale` (float): Maximum particle size as fraction of config radius (default: 1.0)
     - `run_ids` (list): Specific run IDs to process (default: None — all runs)
     - `pick_objects` (list): Specific object names to localize (default: None — all objects)
+    - `seg_label` (int): Segmentation label to extract for all objects (default: None — labels from the config)
+    - `device` (str): `'auto'` (GPU if available), `'cpu'`, `'cuda'` or `'cuda:N'`; the picks are the same on every device (default: `'auto'`)
 
     !!! tip "CoPick-free usage"
         Use `extract_coordinates(seg, min_radius, max_radius, label, method, filter_size)` from `octopi.extract.localize` to localize a single segmentation array directly — returns an `np.ndarray` of shape `(N, 3)` in voxel coordinates `[Z, Y, X]`. See the **Single Tomogram** tab above.

@@ -20,7 +20,7 @@ def pick_particles(
     from octopi.workflows import localize
 
     # Run 3D Localization
-    localize(
+    return localize(
         copick_config_path, voxel_size, seg_info, pick_user_id, pick_session_id, n_procs,
         method, filter_size, radius_min_scale, radius_max_scale,
         run_ids = runIDs, pick_objects = pick_objects, seg_label = seg_label
@@ -68,6 +68,7 @@ def save_parameters(seg_info: Tuple[str, str, str],
 
     # Save to YAML file
     io.save_parameters_yaml(params, output_path)
+    return params
 
 
 @click.command('localize', no_args_is_help=True)
@@ -142,7 +143,7 @@ def run_localize(config, method, seg_info, voxel_size, runids,
     os.makedirs(basepath, exist_ok=True)
     output_path = os.path.join(basepath, f'localize-{pick_user_id}_{pick_session_id}.yaml')
     
-    save_parameters(
+    params = save_parameters(
         seg_info=seg_info,
         config=config,
         voxel_size=voxel_size,
@@ -155,7 +156,8 @@ def run_localize(config, method, seg_info, voxel_size, runids,
         output_path=output_path
     )
 
-    pick_particles(
+    # Add the device and routes that were actually used to the log
+    params["execution"] = pick_particles(
         copick_config_path=config,
         method=method,
         seg_info=seg_info,
@@ -170,6 +172,7 @@ def run_localize(config, method, seg_info, voxel_size, runids,
         n_procs=n_procs,
         seg_label=seg_label,
     )
+    io.save_parameters_yaml(params, output_path)
 
 
 if __name__ == "__main__":
