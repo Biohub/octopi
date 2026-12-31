@@ -1,4 +1,5 @@
 from octopi.extract.localize import process_localization
+from octopi.extract.helpers import resolve_device
 import octopi.processing.evaluate as octopi_evaluate
 from monai.metrics import ConfusionMatrixMetric
 from octopi.models import common as builder
@@ -170,23 +171,22 @@ _LOCALIZE_CTX = {}
 
 
 def _localize_init(config, objects, seg_info, method, voxel_size, filter_size,
-                   radius_min_scale, radius_max_scale, pick_session_id, pick_user_id):
+                   radius_min_scale, radius_max_scale, pick_session_id, pick_user_id, device):
     import copick
     _LOCALIZE_CTX['root'] = copick.from_file(config)
     _LOCALIZE_CTX['args'] = (objects, seg_info, method, voxel_size, filter_size,
-                             radius_min_scale, radius_max_scale, pick_session_id, pick_user_id)
+                             radius_min_scale, radius_max_scale, pick_session_id, pick_user_id, device)
 
 
 def _localize_worker(run_id):
     root = _LOCALIZE_CTX['root']
     args = _LOCALIZE_CTX['args']
-    process_localization(root.get_run(run_id), *args)
-    return run_id
+    return process_localization(root.get_run(run_id), *args)
 
 
 def localize(config, voxel_size, seg_info, pick_user_id, pick_session_id, n_procs = 16,
             method = 'watershed', filter_size = 10, radius_min_scale = 0.4, radius_max_scale = 1.0,
-            run_ids = None, pick_objects = None, seg_label = None):
+            run_ids = None, pick_objects = None, seg_label = None, device = 'auto'):
     """
     Extract 3D Coordinates from the Segmentation Maps
 
@@ -204,7 +204,17 @@ def localize(config, voxel_size, seg_info, pick_user_id, pick_session_id, n_proc
         run_ids (list): The list of run IDs to use for localization
         seg_label (int): Segmentation label value to extract for all objects. When set,
             overrides the copick/model config labels (use for binary masks, foreground=1).
+        device (str): 'auto' (CUDA if available), 'cpu', 'cuda' or 'cuda:N'. The picks are the same
+            on every device. All processes share one GPU; the 'com' method always runs on CPU.
+
+    Returns:
+        dict: The resolved ``device`` and, per object, how often each route was used
+            and the distance-transform cap was reached (``objects``).
     """
+
+    # Resolve once here so an unavailable device fails before any work starts
+    device = resolve_device(device) if method == 'watershed' else 'cpu'
+    summary = {'device': device, 'objects': {}}
 
     # Load the Copick Config
     root = copick.from_file(config)
@@ -252,20 +262,25 @@ def localize(config, voxel_size, seg_info, pick_user_id, pick_session_id, n_proc
     # Exit if No Runs are Available
     if n_run_ids == 0:
         print(f"No runs available for localization with the specified voxel size - {voxel_size}.\nExiting...")
-        return
+        return summary
 
     # Run Localization - Main Parallelization Loop.
     # Rebuilds the copick root in _localize_init to prevent pickling issues.
-    print(f"Using {n_procs} processes to parallelize across {n_run_ids} run IDs.")
+    print(f"Using {n_procs} processes to parallelize across {n_run_ids} run IDs (device: {device}).")
     ctx = mp.get_context("spawn")
     initargs = (config, objects, seg_info, method, voxel_size, filter_size,
-                radius_min_scale, radius_max_scale, pick_session_id, pick_user_id)
+                radius_min_scale, radius_max_scale, pick_session_id, pick_user_id, device)
     with ctx.Pool(processes=n_procs, initializer=_localize_init, initargs=initargs) as pool:
         with tqdm(total=n_run_ids, desc="Localization", unit="run") as pbar:
-            for _ in pool.imap_unordered(_localize_worker, run_ids, chunksize=1):
+            for run_counters in pool.imap_unordered(_localize_worker, run_ids, chunksize=1):
+                for name, counters in run_counters.items():
+                    total = summary['objects'].setdefault(name, {})
+                    for key, value in counters.items():
+                        total[key] = total.get(key, 0) + value
                 pbar.update(1)
 
     print('✅ Localization Complete!')
+    return summary
     
 
 def evaluate(config, 

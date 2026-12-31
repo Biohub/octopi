@@ -86,7 +86,7 @@ click.rich_click.OPTION_GROUPS = {
         {
             "name": "Localize Arguments",
             "options": ["--radius-min-scale", "--radius-max-scale", "--filter-size", 
-                       "--pick-objects", "--n-procs"]
+                       "--pick-objects", "--n-procs", "--device"]
         },
         {
             "name": "Output Arguments",

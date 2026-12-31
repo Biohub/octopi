@@ -226,6 +226,7 @@ The localization algorithm uses **particle size information** from your copick c
         | `--radius-min-scale` | Minimum particle radius scale factor. | `0.5` | Relative to config radius |
         | `--radius-max-scale` | Maximum particle radius scale factor. | `1.0` | Relative to config radius |
         | `--filter-size` | Filter size for peak detection (watershed). | `10` | Ignored for `com` |
+        | `--device` | Device for the watershed method: `auto`, `cpu`, `cuda` or `cuda:N`. | `auto` | Same picks on every device |
         | `--pick-objects` | Specific objects to localize. | All objects | Example: `ribosome,apoferritin` |
         | `--n-procs` | Number of CPU processes for parallelization. | `8` | Defaults to min(cores, runs) |
 

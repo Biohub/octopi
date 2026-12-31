@@ -49,10 +49,12 @@ def _work(run_id):
     import inspect
     from octopi.extract.localize import extract_coordinates
 
-    has_hook = 'timings' in inspect.signature(extract_coordinates).parameters
+    # older checkouts lack the timing hook or the GPU route
+    known = inspect.signature(extract_coordinates).parameters
+    has_hook = 'timings' in known
     opts, seg_info = _CTX['opts'], _CTX['seg_info']
     voxel = opts['voxel_size']
-    rec = {'run': run_id, 'start': time.time(), 'stages': {}, 'picks': {}}
+    rec = {'run': run_id, 'start': time.time(), 'stages': {}, 'picks': {}, 'counters': {}}
     run = _CTX['root'].get_run(run_id)
     if run is None:
         rec['error'] = 'run not found'
@@ -68,11 +70,25 @@ def _work(run_id):
     rec['shape'] = list(seg.shape)
 
     extract_s = write_s = 0.0
+    gpu_args = {}
+    if 'device' in known:
+        from octopi.extract.helpers import resolve_device, upload_segmentation
+        gpu_args['device'] = resolve_device(opts['device'])
+        if gpu_args['device'] != 'cpu':  # one upload per run, as in process_localization
+            import torch
+            torch.cuda.reset_peak_memory_stats(gpu_args['device'])
+            t = time.perf_counter()
+            gpu_args['seg_gpu'] = upload_segmentation(seg, gpu_args['device'])
+            torch.cuda.synchronize(gpu_args['device'])
+            rec['upload_s'] = time.perf_counter() - t
+            extract_s += rec['upload_s']
     for name, label, radius in _CTX['objects']:
+        if gpu_args:
+            gpu_args['counters'] = rec['counters'].setdefault(name, {})
         t = time.perf_counter()
         points = extract_coordinates(
             seg, radius * opts['radius_min_scale'] / voxel, radius * opts['radius_max_scale'] / voxel,
-            label, opts['method'], opts['filter_size'], **({'timings': rec['stages']} if has_hook else {}))
+            label, opts['method'], opts['filter_size'], **({'timings': rec['stages']} if has_hook else {}), **gpu_args)
         extract_s += time.perf_counter() - t
         # same threshold and output convention as process_localization, except that an
         # empty result is written too, so a reused session never keeps stale picks
@@ -92,12 +108,9 @@ def _work(run_id):
     usage = resource.getrusage(resource.RUSAGE_SELF)
     rec.update(extract_s=extract_s, write_s=write_s, end=time.time(), pid=os.getpid(),
                cpu_s=usage.ru_utime + usage.ru_stime, peak_rss_gb=usage.ru_maxrss / 1024 ** 2)
-    try:  # only meaningful once a GPU route exists
-        import torch
-        if torch.cuda.is_available() and torch.cuda.is_initialized():
-            rec['peak_cuda_gb'] = torch.cuda.max_memory_allocated() / 1024 ** 3
-    except ImportError:
-        pass
+    if 'seg_gpu' in gpu_args:
+        rec['peak_cuda_gb'] = torch.cuda.max_memory_allocated(gpu_args['device']) / 1024 ** 3
+        rec['peak_cuda_reserved_gb'] = torch.cuda.max_memory_reserved(gpu_args['device']) / 1024 ** 3
     return rec
 
 
@@ -116,7 +129,7 @@ def run(args):
                for o in root.pickable_objects if o.is_particle and o.name in labels]
     opts = dict(voxel_size=args.voxel_size, method=args.method, filter_size=args.filter_size,
                 radius_min_scale=args.radius_min_scale, radius_max_scale=args.radius_max_scale,
-                pick_user_id=pick_user, pick_session_id=pick_session)
+                pick_user_id=pick_user, pick_session_id=pick_session, device=args.device)
     run_ids = read_runs(args.runs)
 
     t0 = time.time()
@@ -158,8 +171,17 @@ def run(args):
         'peak_rss_gb_sum_workers': sum(r['peak_rss_gb'] for r in by_pid.values()),
         'picks': {o[0]: sum(r['picks'][o[0]] for r in ok) for o in objects},
     }
-    if any('peak_cuda_gb' in r for r in ok):
-        summary['peak_cuda_gb'] = max(r.get('peak_cuda_gb', 0) for r in ok)
+    summary['counters'] = {}
+    for r in ok:
+        for name, counters in r['counters'].items():
+            total = summary['counters'].setdefault(name, {})
+            for k, v in counters.items():
+                total[k] = total.get(k, 0) + v
+    gpu = [r for r in ok if 'peak_cuda_gb' in r]
+    if gpu:  # per worker process
+        summary['upload_s_per_run'] = sum(r['upload_s'] for r in gpu) / len(gpu)
+        summary['peak_cuda_gb'] = max(r['peak_cuda_gb'] for r in gpu)
+        summary['peak_cuda_reserved_gb'] = max(r['peak_cuda_reserved_gb'] for r in gpu)
 
     print(json.dumps(summary, indent=2))
     if args.out:
@@ -250,6 +272,7 @@ def main():
     p.add_argument('--radius-min-scale', type=float, default=0.4)
     p.add_argument('--radius-max-scale', type=float, default=1.0)
     p.add_argument('--workers', type=int, default=8)
+    p.add_argument('--device', default='auto', help='auto, cpu, cuda or cuda:N')
     p.add_argument('--out', help='write the full result as JSON')
     p.set_defaults(func=run)
 
