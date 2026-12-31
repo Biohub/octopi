@@ -1,6 +1,6 @@
 from monai.metrics import ConfusionMatrixMetric
 from mlflow.tracking import MlflowClient
-from octopi.pytorch import trainer
+from octopi.engine import trainer
 from octopi.models import common
 import torch, mlflow, optuna, gc
 from octopi.utils import io

@@ -1,6 +1,6 @@
 from octopi.utils import visualization_tools as viz
 from monai.inferers import sliding_window_inference
-from octopi.pytorch.train_helper import auto_amp
+from octopi.engine.train_helper import auto_amp
 from octopi.utils import stopping_criteria
 import torch, os, mlflow, re, optuna, time
 from contextlib import nullcontext

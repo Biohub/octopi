@@ -26,9 +26,12 @@ The algorithm automatically applies size filtering based on object radii defined
 
     Load a model and apply it directly to a numpy array — useful for custom pipelines or interactive notebooks.
 
+    !!! note "`octopi.pytorch` is now `octopi.engine`"
+        The training, inference and model-search code moved from `octopi.pytorch` to `octopi.engine`. The old import path still works for now but emits a `DeprecationWarning` and will be removed in a future release, so update imports such as `from octopi.pytorch.inference import Predictor`.
+
     ```python
     import numpy as np
-    from octopi.pytorch.inference import Predictor
+    from octopi.engine.inference import Predictor
 
     model_weights = 'model_output/best_model.pth'
     model_config = 'model_output/model_config.yaml'
