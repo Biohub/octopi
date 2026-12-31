@@ -8,7 +8,6 @@ from octopi.entry_points.run_optuna import cli as model_explore
 from octopi.entry_points.run_create_targets import cli as create_targets
 from octopi.entry_points.run_segment import cli as inference
 from octopi.entry_points.run_localize import cli as localize
-from octopi.entry_points.create_slurm_submission import localize_slurm
 from octopi.entry_points.run_evaluate import cli as evaluate
 from octopi.extract.cli import cli as extract_cli
 from octopi.mcp.cli import mcp_cli
@@ -36,4 +35,3 @@ def slurm_routines():
     """Slurm-Octopi 🐙: 🛠️ Tools for Finding Proteins in 🧊 cryo-ET data"""
     pass
 
-slurm_routines.add_command(localize_slurm)

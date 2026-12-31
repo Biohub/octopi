@@ -592,22 +592,57 @@ def test_plan_several_gpus():
 ############################# SLURM #########################
 
 
-@pytest.mark.parametrize("gpu_args, expected, absent", [
-    ([], ["--partition=cpu", "--cpus-per-task=12"], "--gpus"),
-    (["--num-gpus", "2", "--gpu-constraint", "a100", "--n-procs", "24"],
-     ["--partition=gpu", "--gpus=a100:2", "--cpus-per-task=24", "--n-procs 24"], "--num-gpus"),
-])
-def test_slurm_localize_script(tmp_path, monkeypatch, gpu_args, expected, absent):
-    from click.testing import CliRunner
-    from octopi.main import slurm_routines
+@pytest.mark.parametrize("cap", [127, 128])
+def test_squared_distance_matches_scipy_for_both_integer_widths(cap):
+    """The search uses int16 up to cap 127 and int32 above; both must be exact within the cap."""
+    mask = np.zeros((6, 40, 300), dtype=bool)
+    mask[1:5, 4:36, 5:295] = True  # thick slab: distances up to 2 voxels, far below the cap
+    mask[2, 20, 150] = False
+    d2, reached = helpers.squared_distance_torch(torch.from_numpy(mask), cap)
+    assert not reached
+    expected = np.rint(ndi.distance_transform_edt(mask) ** 2)
+    np.testing.assert_array_equal(d2.numpy(), expected)
 
-    monkeypatch.chdir(tmp_path)
-    (tmp_path / "config.json").write_text("{}")
-    args = ["localize", "-c", "config.json", "--seg-uri", "predict:octopi/1"]
-    result = CliRunner().invoke(slurm_routines, args + gpu_args, catch_exceptions=False)
-    assert result.exit_code == 0
-    script = (tmp_path / "localize.sh").read_text()
-    assert "octopi localize -c config.json --seg-uri predict:octopi/1" in script
-    assert all(text in script for text in expected) and absent not in script
-    # options that `octopi localize` does not have are refused before submission
-    assert CliRunner().invoke(slurm_routines, args + ["--device", "cuda"]).exit_code != 0
+    # a blob wider than the cap along every axis is reported as beyond it
+    wide = torch.ones((2 * cap + 3,) * 2 + (3,), dtype=torch.bool)
+    wide[0, 0, 0] = False
+    assert helpers.squared_distance_torch(wide, cap)[1]
+
+
+def test_replacement_worker_takes_the_place_of_the_dead_one():
+    """A worker started after another died must inherit its place, and so its GPU."""
+    import os
+    import subprocess
+    import sys
+    from octopi.workflows import _claim_worker_place
+
+    pids = [0, 0, 0]
+    assert _claim_worker_place(pids) == 0 and pids[0] == os.getpid()
+    dead = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead.wait()
+    pids[:] = [os.getpid(), dead.pid, os.getppid()]  # only the middle process is gone
+    assert _claim_worker_place(pids) == 1 and pids[1] == os.getpid()
+
+
+def test_planning_uses_the_largest_readable_segmentation(tmp_path):
+    """Planning must size for the largest volume and skip runs whose segmentation cannot be read."""
+    import copick
+    from octopi.workflows import _segmentation_size
+
+    root = copick.from_string(json.dumps({
+        "config_type": "filesystem", "name": "test", "description": "", "version": "1.0.0",
+        "pickable_objects": [{"name": "ball", "is_particle": True, "label": 1, "radius": 60}],
+        "overlay_root": f"local://{tmp_path}/overlay", "overlay_fs_args": {"auto_mkdir": True},
+    }))
+    info = ("predict", "octopi", "1")
+    for name, shape in (("small", (4, 6, 8)), ("large", (8, 10, 12)), ("broken", (4, 4, 4))):
+        root.new_run(name).new_segmentation(
+            voxel_size=10.0, name=info[0], user_id=info[1], session_id=info[2], is_multilabel=True,
+        ).from_numpy(np.zeros(shape, dtype=np.uint8))
+    broken = root.get_run("broken").get_segmentations(name=info[0])[0]
+    import shutil
+    shutil.rmtree(str(tmp_path / "overlay" / broken.path.split("overlay/")[-1] / "0"))
+
+    runs = ["small", "broken", "missing", "large"]
+    assert _segmentation_size(root, runs, info, 10.0) == (960, 960)
+    assert _segmentation_size(root, ["broken", "missing"], info, 10.0) is None

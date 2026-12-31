@@ -59,8 +59,8 @@ here disagrees with `--help` on the installed version, `--help` is correct.
   visible GPUs if there are any; no device flag)
 - Output: `-psid/--pick-session-id` [1] · `-pui/--pick-user-id` [octopi]
 - `-lbl/--label` (use one label value for all objects, overriding config labels)
-- `octopi-slurm localize` takes the same options and writes `localize.sh`, plus: `--num-gpus` [0: CPU
-  partition] · `--gpu-constraint` [a6000|a100|h100|h200] · `--job-name` · `--conda-env`
+- Scaling: 1 GPU per ~16 workers and 1 CPU core per worker; for large datasets request several
+  GPUs in the SLURM job (`--gpus=N --cpus-per-task=16N`) and set `--n-procs 16N`
 
 ## evaluate
 - `*-c/--config` · `*-gtuid/--ground-truth-user-id` · `-gtsid/--ground-truth-session-id` ·

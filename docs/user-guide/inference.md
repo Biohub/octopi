@@ -213,7 +213,7 @@ With the `watershed` method, `octopi localize` runs the binary opening, distance
 
 - The device is detected automatically: a GPU is used if there is one, the CPU otherwise. To keep a run on the CPU of a GPU machine, hide the GPU with `CUDA_VISIBLE_DEVICES="" octopi localize ...`.
 - With several GPUs, the `--n-procs` workers are spread evenly over all of them. `CUDA_VISIBLE_DEVICES=0,1` restricts a run to the listed GPUs.
-- `--n-procs` is the number of CPU workers, with or without a GPU. The watershed still runs on the CPU, so allocate one CPU core per worker alongside the GPUs. About 8 workers keep an L40S busy, and an H100 has room for 16; to go faster than that, add GPUs together with workers.
+- `--n-procs` is the number of CPU workers, with or without a GPU. The watershed still runs on the CPU, so allocate one CPU core per worker alongside the GPUs. A GPU keeps up with about 16 workers; to go faster than that, add GPUs together with workers.
 - The workers take turns on a GPU, so its memory use does not depend on how many of them are computing. Each one only keeps its CUDA context and its label volume there (together 0.4 to 0.7 GB for 73 million voxels). If the free memory cannot host all of them, fewer workers are started and a message says so.
 - A volume that needs more memory than is free is processed in overlapping slabs, with the same result. A step that still does not fit, or runs out of memory because another program took it, falls back to the CPU.
 - The GPUs, the workers on each, and the number of slabbed steps and CPU fallbacks are recorded under `execution` in the `localize-<user>_<session>.yaml` log.
@@ -224,18 +224,23 @@ Time for 121 tomograms of 184 x 630 x 630 voxels with six particle classes:
 | GPUs | `--n-procs` | Time |
 |---|---|---|
 | none | 8 | 654 s |
-| 1 L40S | 8 | 135 s |
-| 1 L40S | 16 | 129 s |
-| 2 L40S | 16 | 75 s |
-| 1 H100 | 8 | 122 s |
-| 1 H100 | 16 | 80 s |
+| 1 L40S | 8 | 109 s |
+| 1 L40S | 16 | 86 s |
+| 2 L40S | 16 | 70 s |
 
-On a SLURM cluster, `octopi-slurm localize` writes a submission script (`localize.sh`). It takes the options of `octopi localize`, and requests the CPU partition unless `--num-gpus` is given:
+**Large datasets.** One GPU is enough for tens of tomograms. For hundreds or more, request several GPUs and about 16 CPU cores per GPU, and set `--n-procs` to the number of cores: the workers are spread over all GPUs of the job. On a SLURM cluster, submit `octopi localize` in a batch script, or run it in an interactive GPU session:
 
 ```bash
-octopi-slurm localize \
-    --config config.json --seg-uri predict:unet/1 --n-procs 16 \
-    --num-gpus 2 --gpu-constraint a100
+#!/bin/bash
+#SBATCH --partition=gpu
+#SBATCH --gpus=2
+#SBATCH --cpus-per-task=32
+#SBATCH --mem=64G
+#SBATCH --time=1:00:00
+
+octopi localize \
+    --config config.json --seg-uri predict:unet/1 \
+    --pick-user-id octopi --pick-session-id 1 --n-procs 32
 ```
 
 ??? info "`octopi localize -h`"

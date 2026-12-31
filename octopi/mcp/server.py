@@ -91,8 +91,14 @@ STEP 4 — localize
   This is a fast command — you can run it directly.
   The watershed method uses all visible GPUs automatically and the CPU otherwise; the picks are
   identical either way, and there is no flag to choose. --n-procs is the number of CPU workers,
-  spread evenly over the GPUs: use about 8 per GPU (16 on an H100), with one CPU core each. GPU memory needs no
-  tuning: large volumes are processed in slabs, and a step that does not fit runs on the CPU.
+  spread evenly over the GPUs: use about 16 per GPU, with one CPU core each. GPU
+  memory needs no tuning: large volumes are processed in slabs, and a step that does not fit
+  runs on the CPU.
+  Large datasets (hundreds of tomograms or more): recommend several GPUs with about 16 CPU cores
+  each. On a SLURM cluster, write the user an sbatch script (e.g. --gpus=2 --cpus-per-task=32,
+  then `octopi localize ... --n-procs 32`) or have them
+  request an interactive GPU node and run the command there. Do not suggest octopi-slurm; it is
+  no longer supported.
   Key params: --config, --seg-uri (seg URI), --method, --pick-user-id, --pick-session-id
 
 STEP 5 (optional) — evaluate

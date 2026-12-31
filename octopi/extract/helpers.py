@@ -214,7 +214,11 @@ def squared_distance_torch(mask, cap: int):
         (d2, reached): int32 tensor, and whether any foreground voxel lies beyond the cap.
     """
     import torch
-    d2 = mask.to(torch.int32) * _FAR
+    # Up to cap 127, "far" + cap**2 fits int16, which halves the memory the passes move. Anything
+    # above cap**2 only means "beyond the cap", so the smaller stand-in gives the same answer.
+    small = cap <= 127
+    far = cap * cap + 1 if small else _FAR
+    d2 = mask.to(torch.int16 if small else torch.int32) * far
     for axis, n in enumerate(mask.shape):
         out = d2.clone()
         for k in range(1, min(cap, n - 1) + 1):
@@ -270,7 +274,7 @@ def distance_and_maxima_torch(mask, cap: int, filter_size: int, slabs: List[Tupl
         to_host(d2.narrow(*core).to(torch.uint16), d2_host)
 
         # squared distances are monotonic in distance, so they have the same local maxima
-        heights = d2.to(torch.float32)  # exact: far below 2**24, or _FAR = 2**24 itself
+        heights = d2.to(torch.float32)  # exact: at most _FAR = 2**24
         del d2
         local_max = (heights == maximum_filter_torch(heights, filter_size))
         del heights

@@ -177,11 +177,9 @@ def _localize_init(config, objects, seg_info, method, voxel_size, filter_size,
     import copick
     device, slot = 'cpu', GpuSlot()
     if gpus is not None:
-        plans, semaphores, assigned, started = gpus
-        with started.get_lock():
-            worker = started.value
-            started.value += 1
-        gpu = assigned[worker % len(assigned)]  # modulo: the pool replaces workers that die
+        plans, semaphores, assigned, pids = gpus
+        with pids.get_lock():
+            gpu = assigned[_claim_worker_place(pids)]
         device, slot = plans[gpu].device, GpuSlot(semaphores[gpu], plans[gpu].budget)
     _LOCALIZE_CTX['root'] = copick.from_file(config)
     _LOCALIZE_CTX['args'] = (objects, seg_info, method, voxel_size, filter_size,
@@ -194,18 +192,47 @@ def _localize_worker(run_id):
     return process_localization(root.get_run(run_id), *args)
 
 
+def _claim_worker_place(pids):
+    """
+    Index of the first place in ``pids`` that is free or whose process has died, now marked with
+    this process. A worker that replaces a dead one so takes over its place, and with it its GPU.
+    """
+    def alive(pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            pass
+        return True
+
+    place = next((i for i, pid in enumerate(pids) if pid == 0 or not alive(pid)), 0)
+    pids[place] = os.getpid()
+    return place
+
+
 def _segmentation_size(root, run_ids, seg_info, voxel_size):
-    """Voxels of the first segmentation found, and its size in bytes on a GPU; None without any."""
+    """
+    Voxels of the largest segmentation among the runs, and the largest size in bytes on a GPU;
+    None without any. Only array metadata is read, of at most 32 runs spread evenly over the
+    list, so that planning stays quick for large projects.
+    """
     import zarr
-    for run_id in run_ids:
-        run = root.get_run(run_id)
-        found = run.get_segmentations(name=seg_info[0], user_id=seg_info[1], session_id=seg_info[2],
-                                      voxel_size=float(voxel_size)) if run is not None else []
-        if found:
+    voxels = upload = 0
+    step = max(1, -(-len(run_ids) // 32))
+    for run_id in run_ids[::step]:
+        try:
+            run = root.get_run(run_id)
+            found = run.get_segmentations(name=seg_info[0], user_id=seg_info[1], session_id=seg_info[2],
+                                          voxel_size=float(voxel_size)) if run is not None else []
+            if not found:
+                continue
             array = zarr.open(found[0].zarr(), mode='r')['0']
-            voxels = int(np.prod(array.shape))
-            return voxels, voxels * upload_itemsize(np.dtype(array.dtype))
-    return None
+        except Exception:
+            continue  # process_localization reports an unreadable run and skips it
+        n = int(np.prod(array.shape))
+        voxels, upload = max(voxels, n), max(upload, n * upload_itemsize(np.dtype(array.dtype)))
+    return (voxels, upload) if voxels else None
 
 
 def _plan_localization(gpus, n_procs, root, run_ids, seg_info, voxel_size):
@@ -315,7 +342,7 @@ def localize(config, voxel_size, seg_info, pick_user_id, pick_session_id, n_proc
         summary['device'] = 'cuda'
         summary['gpus'] = {p.device: {'workers': p.workers, 'slots': p.slots, 'slot_gb': round(p.budget / GB, 2)}
                            for p in plans if p.workers}
-        gpu_args = (plans, [ctx.Semaphore(p.slots) for p in plans], assigned, ctx.Value('i', 0))
+        gpu_args = (plans, [ctx.Semaphore(p.slots) for p in plans], assigned, ctx.Array('i', len(assigned)))
     summary['workers'] = n_procs
     print(f"Using {n_procs} processes to parallelize across {n_run_ids} run IDs "
           f"(device: {', '.join(summary['gpus']) or 'cpu'}).")

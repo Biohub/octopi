@@ -122,11 +122,11 @@ def localize_parameters():
         return f
     return decorator
 
-def slurm_parameters(base_job_name: str, gpus: int = 1, default_gpus: int = 1):
+def slurm_parameters(base_job_name: str, gpus: int = 1):
     """Decorator for adding SLURM parameters"""
     def decorator(f):
         if gpus > 1:
-            f = click.option("--num-gpus", type=IntRange(min=0), default=default_gpus,
+            f = click.option("--num-gpus", type=int, default=1,
                             help="Number of GPUs to use")(f)
         if gpus > 0:
             f = click.option("--gpu-constraint", type=click.Choice(['a6000', 'a100', 'h100', 'h200'], case_sensitive=False),
