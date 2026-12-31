@@ -43,7 +43,7 @@ Once connected, you can describe what you want in plain language and Claude hand
 </div>
 
 !!! info "You stay in control"
-    Claude suggests long-running commands instead of running them. You copy, review, and paste. GPU-intensive jobs (`train`, `model-explore`, `segment`) are only run if you explicitly say *"go ahead and run it"*. Fast, CPU-only steps (`create-targets`, `localize`, `evaluate`, `extract`) may be run directly once all their parameters are known.
+    Claude suggests long-running commands instead of running them. You copy, review, and paste. GPU-intensive jobs (`train`, `model-explore`, `segment`) are only run if you explicitly say *"go ahead and run it"*. Fast steps (`create-targets`, `localize`, `evaluate`, `extract`) may be run directly once all their parameters are known.
 
 ---
 

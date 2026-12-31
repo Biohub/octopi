@@ -89,7 +89,10 @@ STEP 3 — segment
 STEP 4 — localize
   Convert segmentation probability maps to 3D particle coordinates using watershed or center-of-mass.
   This is a fast command — you can run it directly.
-  Key params: --config, --seg-uri (seg URI), --method, --pick-user-id, --pick-session-id
+  The watershed method uses a GPU automatically when one is available and the CPU otherwise;
+  the picks are identical either way. --device (auto | cpu | cuda | cuda:N, default auto) forces
+  one. All --n-procs workers share one GPU; if GPU memory runs out, that step falls back to CPU.
+  Key params: --config, --seg-uri (seg URI), --method, --pick-user-id, --pick-session-id, --device
 
 STEP 5 (optional) — evaluate
   Measure Precision, Recall, and F1 against ground truth annotations.
