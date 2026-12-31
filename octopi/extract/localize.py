@@ -1,9 +1,12 @@
-from scipy.sparse.csgraph import connected_components
+from octopi.extract.helpers import (
+    basin_sizes_and_centroids,
+    crop_label_mask,
+    remove_repeated_picks,
+    stage_timer,
+)
 from skimage.segmentation import watershed
-from scipy.sparse import coo_matrix
-from scipy.spatial import cKDTree
 
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 from copick_utils.io import readers
 import scipy.ndimage as ndi
 import numpy as np
@@ -20,6 +23,7 @@ def extract_coordinates(
         label: int = 1,
         method: str = 'watershed',
         filter_size: int = 10,
+        timings: Optional[Dict[str, float]] = None,
 ) -> np.ndarray:
     """
     Extract 3D particle coordinates from a segmentation array.
@@ -34,6 +38,8 @@ def extract_coordinates(
             (center of mass). Default: ``'watershed'``.
         filter_size (int): Gaussian filter size for watershed peak detection.
             Ignored when ``method='com'``. Default: 10.
+        timings (dict, optional): If given, seconds spent in each watershed stage are
+            added to it, keyed by stage name. Ignored when ``method='com'``. Default: None.
 
     Returns:
         points (np.ndarray): Array of 3D coordinates with shape (N, 3).
@@ -53,7 +59,8 @@ def extract_coordinates(
 
     # Core Extraction
     if method == 'watershed':
-        points = extract_particle_centroids_via_watershed(seg, label, filter_size, min_radius, max_radius)
+        points = extract_particle_centroids_via_watershed(
+            seg, label, filter_size, min_radius, max_radius, timings=timings)
     else:
         points = extract_particle_centroids_via_com(seg, label, min_radius, max_radius)
     points = np.array(points)
@@ -158,7 +165,8 @@ def extract_particle_centroids_via_watershed(
     segmentation_idx,
     maxima_filter_size,
     min_particle_radius,
-    max_particle_radius
+    max_particle_radius,
+    timings=None
 ):
     if not maxima_filter_size or maxima_filter_size <= 0:
         raise ValueError("Enter a Non-Zero Filter Size!")
@@ -167,30 +175,32 @@ def extract_particle_centroids_via_watershed(
     min_sz = FOUR_THIRDS_PI * (min_particle_radius ** 3)
     max_sz = FOUR_THIRDS_PI * (max_particle_radius ** 3)
 
-    # boolean mask + bbox in one pass; find_objects avoids np.where's index arrays
-    mask = (segmentation == segmentation_idx)
-    slices = ndi.find_objects(mask.view(np.uint8))
-    if not slices or slices[0] is None:
+    mark = stage_timer(timings)
+
+    crop = crop_label_mask(segmentation, segmentation_idx)
+    mark('crop')
+    if crop is None:
         print(f"No segmentation with label {segmentation_idx} found.")
         return []
-    sl = slices[0]
-    z0, y0, x0 = sl[0].start, sl[1].start, sl[2].start
-    mask_c = mask[sl].copy()  # contiguous crop, lets us free the full-volume mask
-    del mask
+    mask_c, offset = crop
+    del crop
 
     # single-pass morphology (denoise speckles); 6-conn structure == ball(1)
     structure = ndi.generate_binary_structure(3, 1)
     opened = ndi.binary_opening(mask_c, structure=structure)
     del mask_c
+    mark('opening')
     if not opened.any():
         return []
 
     # EDT on bool, result as float32
     dist = ndi.distance_transform_edt(opened).astype(np.float32, copy=False)
+    mark('edt')
 
     # local maxima: size= triggers SciPy's separable 1D path (much faster than footprint=)
     local_max = (dist == ndi.maximum_filter(dist, size=maxima_filter_size))
     local_max &= opened  # restrict to mask; avoids borders/zeros
+    mark('max_filter')
 
     markers, _ = ndi.label(local_max)
     n_markers = int(markers.max())
@@ -200,25 +210,14 @@ def extract_particle_centroids_via_watershed(
     # negate in place to skip an extra float32 ROI allocation for watershed input
     np.negative(dist, out=dist)
     labels_ws = watershed(dist, markers=markers, mask=opened)
+    mark('watershed')
 
-    # size filter via bincount, then centroid only for kept labels
-    n_labels = int(labels_ws.max())
-    if n_labels == 0:
-        return []
-    sizes = np.bincount(labels_ws.ravel(), minlength=n_labels + 1)[1:]
+    # sizes and centroids in one pass, then keep basins within the size limits
+    sizes, coms = basin_sizes_and_centroids(labels_ws)
     keep = (sizes >= min_sz) & (sizes <= max_sz)
-    if not np.any(keep):
-        return []
-
-    kept_indices = np.flatnonzero(keep) + 1  # labels are 1..n_labels
-    coms = np.asarray(
-        ndi.center_of_mass(labels_ws, labels=labels_ws, index=kept_indices),
-        dtype=np.float64,
-    )
-    coms[:, 0] += z0
-    coms[:, 1] += y0
-    coms[:, 2] += x0
-    return list(map(tuple, coms))
+    points = list(map(tuple, coms[keep] + offset))
+    mark('centroids')
+    return points
 
 def extract_particle_centroids_via_com(
         segmentation,
@@ -257,24 +256,3 @@ def extract_particle_centroids_via_com(
         labels=label_objs,
         index=valid_objects,
     )
-
-def remove_repeated_picks(coordinates: np.ndarray,
-                               distance_threshold: float) -> np.ndarray:
-    if coordinates is None or len(coordinates) == 0:
-        return coordinates
-    if len(coordinates) == 1:
-        return coordinates.copy()
-
-    pts = coordinates[:, :3]
-    tree = cKDTree(pts)
-    # Sparse neighbor graph: edges between points within threshold
-    pairs = tree.sparse_distance_matrix(tree, distance_threshold, output_type='coo_matrix')
-    n = len(coordinates)
-    # Make it symmetric and include self-loops
-    A = coo_matrix((np.ones_like(pairs.data), (pairs.row, pairs.col)), shape=(n, n))
-    A = A.maximum(A.T)  # undirected
-    A.setdiag(1)
-
-    n_comp, labels = connected_components(A, directed=False)
-    out = np.vstack([coordinates[labels == k].mean(axis=0) for k in range(n_comp)])
-    return out
