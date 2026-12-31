@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.8.0](https://github.com/Biohub/octopi/compare/octopi-v1.7.0...octopi-v1.8.0) (2026-12-31)
+
+
+### ✨ Features
+
+* agent skill and `octopi agents install` for Claude Code, Codex, and other agents ([#81](https://github.com/Biohub/octopi/issues/81)) ([fe4151b](https://github.com/Biohub/octopi/commit/fe4151b171e7d37d3dd1e7e8958e718c668cc572))
+* publish the octopi skill and MCP server as a Claude Code and Codex plugin marketplace ([#84](https://github.com/Biohub/octopi/issues/84)) ([92a13f5](https://github.com/Biohub/octopi/commit/92a13f50f03e74455ae3a0a1f2695691a433bf5a))
+* run pretrained easymode 3D networks via `--model-weights easymode:<feature>` ([#83](https://github.com/Biohub/octopi/issues/83)) ([13b47b3](https://github.com/Biohub/octopi/commit/13b47b303f0f45da4143f25adfe0cbdceab1fd57))
+
 ## [1.7.0](https://github.com/Biohub/octopi/compare/octopi-v1.6.0...octopi-v1.7.0) (2026-09-09)
 
 
