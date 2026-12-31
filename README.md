@@ -34,16 +34,7 @@ pip install octopi
 
 ### Basic Usage
 
-A particle picking run is a sequence of `octopi` subcommands on a [copick](https://github.com/copick/copick) project:
-
-| Step | Command | What it does |
-|------|---------|--------------|
-| 1 | `octopi create-targets` | Turn picks or segmentations into training targets |
-| 2 | `octopi train` or `octopi model-explore` | Train one model, or search for the best architecture |
-| 3 | `octopi segment` | Predict segmentation masks on tomograms |
-| 4 | `octopi localize` | Convert the masks into particle coordinates |
-| 5 | `octopi evaluate` | Score the coordinates against ground truth |
-
+A particle picking run is a sequence of `octopi` subcommands on a [copick](https://github.com/copick/copick) project.
 The [quick start](https://biohub.github.io/octopi/getting-started/quickstart/) walks through each step with example commands.
 
 You can also let an AI coding agent build and run these commands for you. octopi ships a skill and MCP server for Claude Code, Codex, and other agents; see the [agent guide](https://biohub.github.io/octopi/user-guide/claude-code-mcp/) for setup.
