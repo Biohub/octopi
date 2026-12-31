@@ -97,8 +97,7 @@ STEP 4 — localize
   Large datasets (hundreds of tomograms or more): recommend several GPUs with about 16 CPU cores
   each. On a SLURM cluster, write the user an sbatch script (e.g. --gpus=2 --cpus-per-task=32,
   then `octopi localize ... --n-procs 32`) or have them
-  request an interactive GPU node and run the command there. Do not suggest octopi-slurm; it is
-  no longer supported.
+  request an interactive GPU node and run the command there.
   Key params: --config, --seg-uri (seg URI), --method, --pick-user-id, --pick-session-id
 
 STEP 5 (optional) — evaluate

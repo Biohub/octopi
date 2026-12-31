@@ -29,9 +29,3 @@ routines.add_command(evaluate)
 routines.add_command(agents_cli)
 routines.add_command(mcp_cli)
 routines.add_command(extract_cli)
-
-@click.group(context_settings=cli_context)
-def slurm_routines():
-    """Slurm-Octopi 🐙: 🛠️ Tools for Finding Proteins in 🧊 cryo-ET data"""
-    pass
-
