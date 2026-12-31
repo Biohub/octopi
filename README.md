@@ -34,10 +34,12 @@ pip install octopi
 
 ### Basic Usage
 
-A particle picking run is a sequence of `octopi` subcommands on a [copick](https://github.com/copick/copick) project.
+* A particle picking run is a sequence of `octopi` subcommands on a [copick](https://github.com/copick/copick) project.
 The [quick start](https://biohub.github.io/octopi/getting-started/quickstart/) walks through each step with example commands.
 
-You can also let an AI coding agent build and run these commands for you. octopi ships a skill and MCP server for Claude Code, Codex, and other agents; see the [agent guide](https://biohub.github.io/octopi/user-guide/claude-code-mcp/) for setup.
+* Several pre-trained segmentation models are ready to use for inference; see the [model catalog](https://biohub.github.io/octopi/user-guide/inference/#pretrained-checkpoints) for details.
+
+* You can also let an AI coding agent build and run these commands for you. octopi ships a skill and MCP server for Claude Code, Codex, and other agents; see the [agent guide](https://biohub.github.io/octopi/user-guide/claude-code-mcp/) for setup.
 
 ## 📚 Documentation
 

@@ -94,7 +94,7 @@ octopi segment \
 
 ### Pretrained Checkpoints
 
-In development! Only one pre-trained model is available. More to come.
+octopi currently hosts one checkpoint of its own, with more to come. Many more pretrained networks are available through [easymode](#pretrained-easymode-networks).
 
 !!! tip "Skip training with a pretrained checkpoint"
 
