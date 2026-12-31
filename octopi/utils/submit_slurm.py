@@ -5,7 +5,8 @@ def create_shellsubmit(
     conda_path,
     command,
     num_gpus = 1, 
-    gpu_constraint = 'h100'):
+    gpu_constraint = 'h100',
+    num_cpus = 12):
 
     if num_gpus > 0:
         slurm_gpus = f'#SBATCH --partition=gpu\n#SBATCH --gpus={gpu_constraint}:{num_gpus}'
@@ -16,7 +17,7 @@ def create_shellsubmit(
 
 {slurm_gpus}
 #SBATCH --time=18:00:00
-#SBATCH --cpus-per-task=12
+#SBATCH --cpus-per-task={num_cpus}
 #SBATCH --mem-per-cpu=8G
 #SBATCH --job-name={job_name}
 #SBATCH --output={output_file}

@@ -1,5 +1,6 @@
 from octopi.extract.localize import process_localization
-from octopi.extract.helpers import resolve_device
+from octopi.extract.helpers import free_gpu_memory, select_gpus, upload_itemsize
+from octopi.extract.scheduling import GB, GpuSlot, plan_gpus
 import octopi.processing.evaluate as octopi_evaluate
 from monai.metrics import ConfusionMatrixMetric
 from octopi.models import common as builder
@@ -10,6 +11,7 @@ from octopi.utils import io, parsers
 import multiprocess as mp
 from pprint import pprint
 import copick, torch, os
+import numpy as np
 from tqdm import tqdm
     
 def train(data_generator, loss_function, batch_size = 16,
@@ -171,17 +173,53 @@ _LOCALIZE_CTX = {}
 
 
 def _localize_init(config, objects, seg_info, method, voxel_size, filter_size,
-                   radius_min_scale, radius_max_scale, pick_session_id, pick_user_id, device):
+                   radius_min_scale, radius_max_scale, pick_session_id, pick_user_id, gpus):
     import copick
+    device, slot = 'cpu', GpuSlot()
+    if gpus is not None:
+        plans, semaphores, assigned, started = gpus
+        with started.get_lock():
+            worker = started.value
+            started.value += 1
+        gpu = assigned[worker % len(assigned)]  # modulo: the pool replaces workers that die
+        device, slot = plans[gpu].device, GpuSlot(semaphores[gpu], plans[gpu].budget)
     _LOCALIZE_CTX['root'] = copick.from_file(config)
     _LOCALIZE_CTX['args'] = (objects, seg_info, method, voxel_size, filter_size,
-                             radius_min_scale, radius_max_scale, pick_session_id, pick_user_id, device)
+                             radius_min_scale, radius_max_scale, pick_session_id, pick_user_id, device, slot)
 
 
 def _localize_worker(run_id):
     root = _LOCALIZE_CTX['root']
     args = _LOCALIZE_CTX['args']
     return process_localization(root.get_run(run_id), *args)
+
+
+def _segmentation_size(root, run_ids, seg_info, voxel_size):
+    """Voxels of the first segmentation found, and its size in bytes on a GPU; None without any."""
+    import zarr
+    for run_id in run_ids:
+        run = root.get_run(run_id)
+        found = run.get_segmentations(name=seg_info[0], user_id=seg_info[1], session_id=seg_info[2],
+                                      voxel_size=float(voxel_size)) if run is not None else []
+        if found:
+            array = zarr.open(found[0].zarr(), mode='r')['0']
+            voxels = int(np.prod(array.shape))
+            return voxels, voxels * upload_itemsize(np.dtype(array.dtype))
+    return None
+
+
+def _plan_localization(gpus, n_procs, root, run_ids, seg_info, voxel_size):
+    """Assign the workers to GPUs (see ``plan_gpus``) and print the outcome."""
+    size = _segmentation_size(root, run_ids, seg_info, voxel_size) if gpus else None
+    if size is None:
+        return [], []
+    wanted = min(n_procs, len(run_ids))  # further workers would have nothing to do
+    plans, assigned = plan_gpus(wanted, {gpu: free_gpu_memory(gpu) for gpu in gpus}, *size)
+    if not assigned:
+        print("Not enough free GPU memory; using the CPU.")
+    elif len(assigned) < wanted:
+        print(f"Free GPU memory allows {len(assigned)} workers instead of {wanted}.")
+    return plans, assigned
 
 
 def localize(config, voxel_size, seg_info, pick_user_id, pick_session_id, n_procs = 16,
@@ -205,16 +243,19 @@ def localize(config, voxel_size, seg_info, pick_user_id, pick_session_id, n_proc
         seg_label (int): Segmentation label value to extract for all objects. When set,
             overrides the copick/model config labels (use for binary masks, foreground=1).
         device (str): 'auto' (CUDA if available), 'cpu', 'cuda' or 'cuda:N'. The picks are the same
-            on every device. All processes share one GPU; the 'com' method always runs on CPU.
+            on every device. 'auto' spreads the processes over all visible GPUs, 'cuda' uses the
+            first one; the 'com' method always runs on CPU.
 
     Returns:
-        dict: The resolved ``device`` and, per object, how often each route was used
-            and the distance-transform cap was reached (``objects``).
+        dict: The ``device`` type, the number of ``workers``, the ``gpus`` used (workers, slots
+            and memory per slot of each), how many classes were ``slabbed`` or fell back to the
+            CPU (``cpu_fallbacks``), and the counters of ``extract_coordinates`` per object
+            (``objects``).
     """
 
     # Resolve once here so an unavailable device fails before any work starts
-    device = resolve_device(device) if method == 'watershed' else 'cpu'
-    summary = {'device': device, 'objects': {}}
+    gpus = select_gpus(device) if method == 'watershed' else []
+    summary = {'device': 'cpu', 'workers': 0, 'gpus': {}, 'slabbed': 0, 'cpu_fallbacks': 0, 'objects': {}}
 
     # Load the Copick Config
     root = copick.from_file(config)
@@ -266,10 +307,20 @@ def localize(config, voxel_size, seg_info, pick_user_id, pick_session_id, n_proc
 
     # Run Localization - Main Parallelization Loop.
     # Rebuilds the copick root in _localize_init to prevent pickling issues.
-    print(f"Using {n_procs} processes to parallelize across {n_run_ids} run IDs (device: {device}).")
     ctx = mp.get_context("spawn")
+    plans, assigned = _plan_localization(gpus, n_procs, root, run_ids, seg_info, voxel_size)
+    gpu_args = None
+    if assigned:
+        n_procs = len(assigned)
+        summary['device'] = 'cuda'
+        summary['gpus'] = {p.device: {'workers': p.workers, 'slots': p.slots, 'slot_gb': round(p.budget / GB, 2)}
+                           for p in plans if p.workers}
+        gpu_args = (plans, [ctx.Semaphore(p.slots) for p in plans], assigned, ctx.Value('i', 0))
+    summary['workers'] = n_procs
+    print(f"Using {n_procs} processes to parallelize across {n_run_ids} run IDs "
+          f"(device: {', '.join(summary['gpus']) or 'cpu'}).")
     initargs = (config, objects, seg_info, method, voxel_size, filter_size,
-                radius_min_scale, radius_max_scale, pick_session_id, pick_user_id, device)
+                radius_min_scale, radius_max_scale, pick_session_id, pick_user_id, gpu_args)
     with ctx.Pool(processes=n_procs, initializer=_localize_init, initargs=initargs) as pool:
         with tqdm(total=n_run_ids, desc="Localization", unit="run") as pbar:
             for run_counters in pool.imap_unordered(_localize_worker, run_ids, chunksize=1):
@@ -278,6 +329,11 @@ def localize(config, voxel_size, seg_info, pick_user_id, pick_session_id, n_proc
                     for key, value in counters.items():
                         total[key] = total.get(key, 0) + value
                 pbar.update(1)
+
+    if assigned:
+        totals = summary['objects'].values()
+        summary['slabbed'] = sum(t.get('slabbed', 0) for t in totals)
+        summary['cpu_fallbacks'] = sum(t.get('cpu_route', 0) for t in totals)
 
     print('✅ Localization Complete!')
     return summary

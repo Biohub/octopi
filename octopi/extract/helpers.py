@@ -1,6 +1,6 @@
 """Shared helpers for turning segmentation volumes into particle coordinates."""
 from time import perf_counter
-from typing import Callable, Dict, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 import re
 
 from scipy.sparse.csgraph import connected_components
@@ -127,6 +127,28 @@ def resolve_device(device: str = 'auto') -> str:
     return device
 
 
+def select_gpus(device: str = 'auto') -> List[str]:
+    """Every visible GPU for ``'auto'``, the given one for ``'cuda[:N]'``, none for ``'cpu'``."""
+    resolved = resolve_device(device)
+    if resolved == 'cpu':
+        return []
+    import torch
+    if device == 'auto':
+        return [f'cuda:{i}' for i in range(torch.cuda.device_count())]
+    return ['cuda:0' if resolved == 'cuda' else resolved]
+
+
+def free_gpu_memory(device: str) -> int:
+    """Bytes that new processes can use on a GPU; 0 if it cannot even hold a CUDA context."""
+    import torch
+    try:
+        return torch.cuda.mem_get_info(device)[0]
+    except RuntimeError as e:
+        if not is_out_of_memory(e):
+            raise
+        return 0
+
+
 def is_out_of_memory(error: BaseException) -> bool:
     """True for allocator errors and for a CUDA context that does not fit on the device."""
     import torch
@@ -134,11 +156,16 @@ def is_out_of_memory(error: BaseException) -> bool:
         isinstance(error, RuntimeError) and 'out of memory' in str(error).lower())
 
 
+def upload_itemsize(dtype: np.dtype) -> int:
+    """Bytes per voxel of a label volume after ``upload_segmentation``."""
+    return 8 if dtype.kind == 'u' and dtype.itemsize > 1 else dtype.itemsize
+
+
 def upload_segmentation(segmentation, device):
     """Copy a label volume to a torch device; a tensor already there is returned as is."""
     import torch
     if isinstance(segmentation, np.ndarray):
-        if segmentation.dtype.kind == 'u' and segmentation.dtype.itemsize > 1:
+        if upload_itemsize(segmentation.dtype) != segmentation.dtype.itemsize:
             segmentation = segmentation.astype(np.int64)  # torch barely supports wide unsigned types
         segmentation = torch.from_numpy(np.ascontiguousarray(segmentation))
     return segmentation.to(device)
@@ -198,22 +225,59 @@ def squared_distance_torch(mask, cap: int):
     return d2, bool(d2.max() > cap * cap)
 
 
-def adaptive_squared_distance_torch(mask, max_radius: float, counters: Optional[Dict[str, int]] = None):
+def search_caps(max_radius: float) -> List[int]:
+    """Search caps to try in turn: ``ceil(max_radius) + 2``, then doubled up to 4x that."""
+    caps = [int(min(np.ceil(max_radius) + 2, MAX_CAP))]  # max_radius may be inf (no upper size bound)
+    limit = min(4 * caps[0], MAX_CAP)
+    while caps[-1] < limit:
+        caps.append(min(2 * caps[-1], limit))
+    return caps
+
+
+def distance_and_maxima_torch(mask, cap: int, filter_size: int, slabs: List[Tuple[int, int]]):
     """
-    Exact squared distances, doubling the search cap while it is too short (up to 4x the
-    first cap of ``ceil(max_radius) + 2``). Returns None if the last cap is still too short.
+    Squared distance to the background and local maxima of ``mask``, one slab at a time.
+
+    Args:
+        mask (torch.Tensor): 3D boolean mask.
+        cap (int): Search cap of the distance transform, in voxels.
+        filter_size (int): Window of the max filter.
+        slabs (list): (start, stop) of each slab along the longest axis. The result does not
+            depend on them, because every slab is computed with a halo.
+
+    Returns:
+        (d2, local_max): uint16 and boolean arrays, or None if a distance exceeds the cap.
     """
-    cap = int(min(np.ceil(max_radius) + 2, MAX_CAP))  # max_radius may be inf (no upper size bound)
-    limit = min(4 * cap, MAX_CAP)
-    d2, reached = squared_distance_torch(mask, cap)
-    if reached:
-        count(counters, 'cap_reached')
-    while reached and cap < limit:
-        cap = min(2 * cap, limit)
+    import torch
+    axis = int(np.argmax(mask.shape))
+    # A maximum depends on distances up to half a window away, and those on voxels within the
+    # cap. A distance beyond the cap in the halo is in the core of another slab, and found there.
+    halo = cap + filter_size // 2
+    d2_host = np.empty(tuple(mask.shape), dtype=np.uint16)
+    max_host = np.empty(tuple(mask.shape), dtype=bool)
+
+    for start, stop in slabs:
+        low, high = max(start - halo, 0), min(stop + halo, mask.shape[axis])
+        core = (axis, start - low, stop - start)
+
+        def to_host(tensor, array):
+            torch.from_numpy(array).narrow(axis, start, stop - start).copy_(tensor)
+
+        slab = mask.narrow(axis, low, high - low)
+        d2, reached = squared_distance_torch(slab, cap)
+        if reached and bool(d2.narrow(*core).max() > cap * cap):
+            return None
+        to_host(d2.narrow(*core).to(torch.uint16), d2_host)
+
+        # squared distances are monotonic in distance, so they have the same local maxima
+        heights = d2.to(torch.float32)  # exact: far below 2**24, or _FAR = 2**24 itself
         del d2
-        count(counters, 'cap_recomputed')
-        d2, reached = squared_distance_torch(mask, cap)
-    return None if reached else d2
+        local_max = (heights == maximum_filter_torch(heights, filter_size))
+        del heights
+        local_max &= slab
+        to_host(local_max.narrow(*core).contiguous(), max_host)
+        del local_max
+    return d2_host, max_host
 
 
 def maximum_filter_torch(volume, size: int):

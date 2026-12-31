@@ -209,9 +209,14 @@ octopi localize -c config.json --seg-uri predict:octopi/1 \
 `--method` is `watershed` (default) or `com`. Set `--voxel-size` to match the segmentation (default 10).
 
 The watershed method runs its heavy steps on a GPU when one is available and on CPU otherwise. The
-picks are identical on both, and the device is detected: there is no flag for it. All `--n-procs`
-workers share one GPU, and a step that runs out of GPU memory falls back to CPU by itself. `com`
-always runs on CPU.
+picks are identical on both, and the device is detected: there is no flag for it. `com` always runs on CPU.
+- `--n-procs` is the number of CPU workers. They are spread evenly over all visible GPUs
+  (`CUDA_VISIBLE_DEVICES` restricts them) and take turns on each. Use about 8 workers per GPU (16
+  on an H100), with one CPU core each. Beyond that, only more GPUs make it faster.
+- GPU memory needs no tuning. Volumes that do not fit are processed in slabs with the same result, fewer
+  workers start if the GPU cannot host them all, and a step that still does not fit runs on CPU.
+- On SLURM, `octopi-slurm localize <localize options> --num-gpus 2 --gpu-constraint a100` writes
+  `localize.sh`; without `--num-gpus` it requests the CPU partition.
 
 ### 5. evaluate (fast, you may run it)
 ```bash

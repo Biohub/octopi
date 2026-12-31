@@ -1,17 +1,18 @@
 from octopi.extract.helpers import (
-    adaptive_squared_distance_torch,
     basin_sizes_and_centroids,
     binary_opening_torch,
     count,
     crop_label_mask,
     crop_label_mask_torch,
+    distance_and_maxima_torch,
     is_out_of_memory,
-    maximum_filter_torch,
     remove_repeated_picks,
     resolve_device,
+    search_caps,
     stage_timer,
     upload_segmentation,
 )
+from octopi.extract.scheduling import WHOLE_CROP, GpuSlot, slab_bounds
 from skimage.segmentation import watershed
 
 from typing import Dict, List, Optional, Tuple
@@ -36,6 +37,7 @@ def extract_coordinates(
         device: str = 'auto',
         seg_gpu=None,
         counters: Optional[Dict[str, int]] = None,
+        gpu_slot: GpuSlot = GpuSlot(),
 ) -> np.ndarray:
     """
     Extract 3D particle coordinates from a segmentation array.
@@ -57,8 +59,11 @@ def extract_coordinates(
         seg_gpu (torch.Tensor, optional): ``seg`` already on ``device``, to avoid uploading it
             again for every class. Default: None.
         counters (dict, optional): If given, the route taken (``gpu_route``, ``cpu_route``,
-            ``oom_fallback``) and the GPU distance-transform events (``cap_reached``,
-            ``cap_recomputed``, ``cap_cpu_transform``) are counted in it. Default: None.
+            ``oom_fallback``, ``budget_fallback``) and the GPU distance-transform events
+            (``slabbed``, ``cap_reached``, ``cap_recomputed``, ``cpu_transform``) are counted
+            in it. Default: None.
+        gpu_slot (GpuSlot): Limits on the use of the GPU when several processes share it.
+            Default: no limits.
 
     Returns:
         points (np.ndarray): Array of 3D coordinates with shape (N, 3).
@@ -81,21 +86,12 @@ def extract_coordinates(
     if method == 'watershed':
         device = resolve_device(device)
         if device != 'cpu':
-            try:
-                points = extract_particle_centroids_via_watershed_gpu(
-                    seg if seg_gpu is None else seg_gpu, label, filter_size, min_radius, max_radius,
-                    device=device, timings=timings, counters=counters)
+            points = extract_particle_centroids_via_watershed_gpu(
+                seg if seg_gpu is None else seg_gpu, label, filter_size, min_radius, max_radius,
+                device=device, timings=timings, counters=counters, slot=gpu_slot)
+            if points is not None:
                 count(counters, 'gpu_route')
-            except RuntimeError as e:
-                if not is_out_of_memory(e):
-                    raise
-                warnings.warn(f"{device} ran out of memory for label {label}; using the CPU instead.")
-                count(counters, 'oom_fallback')
         if points is None:
-            if device != 'cpu':
-                # outside the except block, where the traceback would keep the tensors alive
-                import torch
-                torch.cuda.empty_cache()
             points = extract_particle_centroids_via_watershed(
                 seg, label, filter_size, min_radius, max_radius, timings=timings)
             count(counters, 'cpu_route')
@@ -128,7 +124,8 @@ def process_localization(
     radius_max_scale: float = 1.0,
     pick_session_id: str = '1',
     pick_user_id: str = 'octopi',
-    device: str = 'auto'
+    device: str = 'auto',
+    gpu_slot: GpuSlot = GpuSlot()
     ) -> Dict[str, Dict[str, int]]:
     """
     Process localization for a given run and set of objects.
@@ -145,6 +142,7 @@ def process_localization(
         pick_session_id (str): Session ID for picks.
         pick_user_id (str): User ID for picks.
         device (str): 'auto', 'cpu', 'cuda' or 'cuda:N' (watershed only; 'com' runs on CPU).
+        gpu_slot (GpuSlot): Limits on the use of the GPU when several processes share it.
 
     Returns:
         counters (dict): For each object, the counters of ``extract_coordinates``.
@@ -192,6 +190,7 @@ def process_localization(
             seg, min_radius, max_radius,
             label, method, filter_size,
             device=device, seg_gpu=seg_gpu, counters=counters.setdefault(name, {}),
+            gpu_slot=gpu_slot,
         )
 
         if points.size > 2:
@@ -272,13 +271,16 @@ def extract_particle_centroids_via_watershed_gpu(
     max_particle_radius,
     device='cuda',
     timings=None,
-    counters=None
+    counters=None,
+    slot=GpuSlot()
 ):
     """
     Same result as ``extract_particle_centroids_via_watershed``, with the opening, distance
     transform and max filter on a torch device. The watershed runs on CPU on identical inputs.
+    Returns None if the GPU does not have enough memory.
 
     ``segmentation`` is an array, or a tensor from ``upload_segmentation`` to reuse an upload.
+    ``slot`` is held only while the device is in use.
     """
     import torch
     if not maxima_filter_size or maxima_filter_size <= 0:
@@ -287,13 +289,63 @@ def extract_particle_centroids_via_watershed_gpu(
     on_cuda = torch.device(device).type == 'cuda'
     mark = stage_timer(timings, sync=(lambda: torch.cuda.synchronize(device)) if on_cuda else None)
 
+    with slot.semaphore:
+        mark('wait')
+        try:
+            result = _gpu_stages(
+                segmentation, segmentation_idx, maxima_filter_size, max_particle_radius,
+                device, slot.budget, counters, mark)
+        except RuntimeError as e:
+            if not is_out_of_memory(e):
+                raise
+            warnings.warn(f"{device} ran out of memory for label {segmentation_idx}; using the CPU instead.")
+            count(counters, 'oom_fallback')
+            result = None
+        # Give the memory to the next slot holder. This has to wait until the except block
+        # is left, because the traceback keeps the tensors alive.
+        if on_cuda:
+            torch.cuda.empty_cache()
+        mark('release')
+    if not result:
+        return result
+
+    opened, offset, distances = result
+    if distances is None:
+        # Blob too thick for the capped search, or for a slab: exact transform on CPU
+        count(counters, 'cpu_transform')
+        dist = ndi.distance_transform_edt(opened).astype(np.float32, copy=False)
+        local_max = (dist == ndi.maximum_filter(dist, size=maxima_filter_size)) & opened
+    else:
+        # scipy also takes a float64 square root of the integer and we then cast to float32;
+        # doing it here, not on the GPU, keeps the watershed input bit-identical
+        d2, local_max = distances
+        dist = np.empty(d2.shape, dtype=np.float32)
+        np.sqrt(d2, out=dist, dtype=np.float64, casting='same_kind')
+    mark('edt')
+
+    return _watershed_centroids(
+        dist, opened, local_max, offset, min_particle_radius, max_particle_radius, mark)
+
+
+def _gpu_stages(segmentation, label, filter_size, max_radius, device, budget, counters, mark):
+    """
+    The part of the GPU route that uses the GPU.
+
+    Returns:
+        (opened, offset, (d2, local_max)) as host arrays, with None for the last pair if it has
+        to be computed on CPU; [] if the label is absent; None if ``budget`` is too small.
+    """
+    if budget is not None and np.prod(segmentation.shape) * WHOLE_CROP > budget:
+        count(counters, 'budget_fallback')
+        return None
+
     segmentation = upload_segmentation(segmentation, device)
     mark('transfer')
 
-    crop = crop_label_mask_torch(segmentation, segmentation_idx)
+    crop = crop_label_mask_torch(segmentation, label)
     mark('crop')
     if crop is None:
-        print(f"No segmentation with label {segmentation_idx} found.")
+        print(f"No segmentation with label {label} found.")
         return []
     mask_c, offset = crop
     del crop
@@ -304,36 +356,25 @@ def extract_particle_centroids_via_watershed_gpu(
     if not opened.any():
         return []
 
-    # Squared distances are monotonic in distance, so they have the same local maxima
-    d2 = adaptive_squared_distance_torch(opened, max_particle_radius, counters)
-    if d2 is None:
-        # Blob too thick for the capped search: exact transform on CPU
-        count(counters, 'cap_cpu_transform')
-        dist = ndi.distance_transform_edt(opened.cpu().numpy()).astype(np.float32, copy=False)
-        heights = torch.from_numpy(dist).to(device)
-    else:
-        heights = d2.to(torch.float32)  # exact: d2 is far below 2**24
-    mark('edt')
+    distances = None
+    for attempt, cap in enumerate(search_caps(max_radius)):
+        slabs = slab_bounds(tuple(opened.shape), cap + filter_size // 2, budget)
+        if slabs is None:
+            break
+        if attempt > 0:
+            count(counters, 'cap_recomputed')
+        distances = distance_and_maxima_torch(opened, cap, filter_size, slabs)
+        if distances is not None:
+            break
+        if attempt == 0:
+            count(counters, 'cap_reached')
+    if slabs is not None and len(slabs) > 1:
+        count(counters, 'slabbed')
+    mark('edt_max_filter')
 
-    local_max = (heights == maximum_filter_torch(heights, maxima_filter_size))
-    local_max &= opened
-    del heights
-    mark('max_filter')
-
-    if d2 is not None:
-        d2 = d2.to(torch.uint16).cpu().numpy()
-    opened, local_max = opened.cpu().numpy(), local_max.cpu().numpy()
+    opened = opened.cpu().numpy()
     mark('transfer')
-
-    if d2 is not None:
-        # scipy also takes a float64 square root of the integer and we then cast to float32;
-        # doing it here, not on the GPU, keeps the watershed input bit-identical
-        dist = np.empty(d2.shape, dtype=np.float32)
-        np.sqrt(d2, out=dist, dtype=np.float64, casting='same_kind')
-        mark('edt')
-
-    return _watershed_centroids(
-        dist, opened, local_max, offset, min_particle_radius, max_particle_radius, mark)
+    return opened, offset, distances
 
 
 def _watershed_centroids(dist, opened, local_max, offset, min_radius, max_radius, mark):

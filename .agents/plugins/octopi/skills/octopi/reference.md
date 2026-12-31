@@ -55,9 +55,12 @@ here disagrees with `--help` on the installed version, `--help` is correct.
 - `*-c/--config` · `-m/--method` [watershed|com] · `-suri/--seg-uri` [predict:octopi/1] ·
   `-vs/--voxel-size` [10] · `--runIDs`
 - `-rmin/--radius-min-scale` [0.5] · `-rmax/--radius-max-scale` [1.0] · `-fs/--filter-size` [10] ·
-  `-obj/--pick-objects` (subset of objects) · `-np/--n-procs` [8]
+  `-obj/--pick-objects` (subset of objects) · `-np/--n-procs` [8] (CPU workers, spread over the
+  visible GPUs if there are any; no device flag)
 - Output: `-psid/--pick-session-id` [1] · `-pui/--pick-user-id` [octopi]
 - `-lbl/--label` (use one label value for all objects, overriding config labels)
+- `octopi-slurm localize` takes the same options and writes `localize.sh`, plus: `--num-gpus` [0: CPU
+  partition] · `--gpu-constraint` [a6000|a100|h100|h200] · `--job-name` · `--conda-env`
 
 ## evaluate
 - `*-c/--config` · `*-gtuid/--ground-truth-user-id` · `-gtsid/--ground-truth-session-id` ·

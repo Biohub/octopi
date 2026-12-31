@@ -79,7 +79,7 @@ def save_parameters(seg_info: Tuple[str, str, str],
               help="Session ID for the particle picks")
 # Localize Arguments
 @click.option('-np', '--n-procs', type=int, default=8,
-              help="Number of CPU processes to parallelize runs across. Defaults to the max number of cores available or available runs")
+              help="Number of CPU processes to parallelize runs across. They share the visible GPUs, if any. Defaults to the max number of cores available or available runs")
 @click.option('-obj', '--pick-objects', type=str, default=None,
               callback=lambda ctx, param, value: parsers.parse_list(value) if value else None,
               help="Specific Objects to Find Picks for")
