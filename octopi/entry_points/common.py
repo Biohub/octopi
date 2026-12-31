@@ -121,20 +121,3 @@ def localize_parameters():
                         help="Voxel size")(f)
         return f
     return decorator
-
-def slurm_parameters(base_job_name: str, gpus: int = 1):
-    """Decorator for adding SLURM parameters"""
-    def decorator(f):
-        if gpus > 1:
-            f = click.option("--num-gpus", type=int, default=1,
-                            help="Number of GPUs to use")(f)
-        if gpus > 0:
-            f = click.option("--gpu-constraint", type=click.Choice(['a6000', 'a100', 'h100', 'h200'], case_sensitive=False),
-                            default='h100',
-                            help="GPU constraint")(f)
-        f = click.option("--job-name", type=str, default=base_job_name,
-                        help="Job name for SLURM job")(f)
-        f = click.option("--conda-env", type=click.Path(), default='/hpc/projects/group.czii/conda_environments/pyUNET/',
-                        help="Path to Conda environment")(f)
-        return f
-    return decorator

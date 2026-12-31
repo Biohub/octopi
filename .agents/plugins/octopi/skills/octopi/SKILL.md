@@ -220,8 +220,7 @@ picks are identical on both, and the device is detected: there is no flag for it
   CPU, is enough.
 - On a cluster, don't run a big localization on the login node. Either write a SLURM script for the
   user (`#SBATCH --gpus=2 --cpus-per-task=32`, then `octopi localize ... --n-procs 32`), or tell
-  them to request an interactive GPU node and run the command there. `octopi-slurm` is no longer
-  supported; don't suggest it.
+  them to request an interactive GPU node and run the command there.
 
 ### 5. evaluate (fast, you may run it)
 ```bash
