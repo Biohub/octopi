@@ -51,7 +51,7 @@ dependencies = [
     "copick-utils",
     "multiprocess",
     "optuna-dashboard",
-    "optuna-integration[botorch,pytorch_lightning]",
+    "optuna-integration[botorch]",
 ]
 
 [project.optional-dependencies]
